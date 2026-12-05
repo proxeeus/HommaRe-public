@@ -1737,8 +1737,18 @@ void handle_event(const SDL_Event &event) {
         if (event.wheel.windowID == ours) {
             PendingInput e;
             e.kind = PendingInput::WHEEL;
-            double steps =
-                event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.y : event.wheel.y;
+            // The wheel turns the way the system's scroll direction says, as
+            // in every other app: with "natural scrolling" on, SDL reports
+            // the flipped value and the game gets it as it is.
+            // RECOMP_WHEEL_SYSTEM=0 undoes the flip instead, so the game sees
+            // the wheel's physical direction as it would on Windows.
+            static const bool system_direction = [] {
+                const char *v = recomp_env("WHEEL_SYSTEM");
+                return !(v && v[0] == '0');
+            }();
+            double steps = !system_direction && event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED
+                               ? -event.wheel.y
+                               : event.wheel.y;
             // A high-resolution wheel (libinput's on Linux, some mice on
             // Windows) reports a notch as several fractions of one, which a
             // game written for whole notches (WHEEL_DELTA, 120) handles badly.

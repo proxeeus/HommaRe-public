@@ -222,3 +222,34 @@ ToE, камера отдалена до упора и наклонена к го
 - **Пул.** `homm5_pool_create` (замена `00504d30`, native/scene.c) просит класс 2178309 вершин (70 МБ, в 2,6 раза больше); при неудаче игра сама просит меньше. `RECOMP_HOMM5_POOL_VERTS=n` — другое число, `0` — как в игре. На вытесняющем виде 8,6 → 32 fps, обычных Lock 0. Пока только ToE: базовой игре и HoF нужны свои адреса.
 - **Повтор.** Сохранение карты, `mission_camera_def_pos 50 -30 16 69`, клик по портрету героя, Home. Вытеснение начинается не каждый раз; с `RECOMP_D3D9_PROBE_HOTKEY=1` и `RECOMP_HOST_DUMP_DIR` в наших прогонах начиналось всегда.
 - **Что дальше.** Оставшееся — CPU игры на таком виде: обход сцены `00541c10` ~33%, вызовы D3D9 ~30%, `005a2510` ~14%.
+
+### Same view: 32 → 40 fps (2026-12-06, continued)
+
+Measured with the same scenario plus `RECOMP_UNSEEN_FPS=0 RECOMP_ASSUME_FOCUS=1` (otherwise a window behind other windows is capped at 10 fps, and the game without focus sleeps 40 ms a frame itself: `Sleep(0x28)` in its main loop `004db860`). M2 Pro, two runs each, interleaved with the shadow-tilt build. No switches: everything below is the engine's behaviour.
+
+| Build | fps | draws per frame |
+|---|---|---|
+| shadow-tilt (b8c703c) | 31.8 · 32.1 | 7150 |
+| + rounding mode, `guest_call`, native index fill (4109b96) | 34.7 · 34.6 | 7150 |
+| + MaxVertexIndex 0xffffff, sync by mask pages (c39a057) | **40.0 · 40.2** | **2000** |
+
+- **Rounding mode.** The game sets MXCSR to truncate, so every import call wrote FPCR twice: to round-to-nearest on the way into the shim and back on the way out. The D3D9 device methods (draws, states, constants, textures, streams, buffer Lock/Unlock) are tens of thousands of calls a frame with no float arithmetic of their own; they now run in the guest's rounding mode (`fp_neutral_import`, runtime/imports.cpp). That was 4.7% of the main thread.
+- **`guest_call`.** A call from native code into guest code ended in a `longjmp` through `recomp_callback_return`, and on macOS `setjmp`/`longjmp` save and restore the signal mask with a system call (three syscalls per call, once per skinned part in the GPU skinning path). The callee now gets the sentinel as its expected return (ret_hint), so a plain RET comes straight back, and the jump buffer uses `_setjmp`/`_longjmp`.
+- **Index fill `00507290`.** The native path only covered fills into an already locked buffer, and every batch flush unlocks it, so each draw's first fill ran the translated original. The native path now makes the original's calls itself (the flush `00508e30` on a mode change, the ring entry's Lock with NOOVERWRITE, `0050ba90`) with the same frame, registers and return addresses, then copies the indices.
+- **MaxVertexIndex.** The big one. The enlarged pool (2178309 vertices) produced vertex indices past 2^20, the device (MaxVertexIndex 0xfffff) refused one draw, and the game answers a failed DrawIndexedPrimitive by dropping base offsets from its indices for good (`00508e30` sets `010f7898`): every fill then flushes the batch, one draw per piece of geometry. The device now reports and enforces 0xffffff, what D3D9 hardware of the time reported (GeForce 8 and later; the primitive limit stays 0xfffff): 7150 → 2000 draws a frame.
+- **Sync by mask.** Batches take vertices from all over the 70 MB pool, and two loops ran over every page of a draw's index span (~17000 pages). The sync now visits only the mask's pages (`PageMask::next`), and the mask is built from 64-vertex blocks marked in the same pass that finds the index span (NEON, 16 indices at a time). Checked vertex by vertex: 6.9 billion vertex reads, none differing from the guest copy.
+
+Picture (F8 probe frames): the main view, reflection and shadow map match the shadow-tilt build apart from animation.
+
+**User's decision (2026-12-06):** game internals may change, the picture may not. Animation LOD (40 → 44–45 fps on this view) and a reflection without particles (40 → 46 fps) were rejected; the goal is 60 fps with no loss of quality.
+
+**Where the time goes now** (40 fps, ~25 ms a frame, 25 s `sample`): water reflection `0057a5d0` 32% (scene walk 14%, of which particles 10.5%; draw list 13%; particle drawing 5.5%), main scene walk `00541c10` 29% (particles 10%, quadtree and animation 9%, `00541640` 6%), shadow 11%, main draw list 10%, main particles 4%. By function: the `CStandardParticleEffect` particles (vtable slot 0x1c, `005a2510`) are 13.6% self time: each particle's key frames are found by binary search and interpolated, bound by memory and branches. The kit's draw path is ~15% (sync 3.7%, `mprotect` from re-closing pages 3.3%, index scan 3%).
+
+Checked and not helping:
+- **Culling the reflection by the water.** The reflection is culled with the main view's camera plus four planes through the projected box of the visible water; on this view that box is nearly the whole screen (visible water at both the top edge of the frame and the shore at the bottom). Culling by an object's mirrored footprint against the 16×16 water cells (`0057a5d0` takes their spheres, radius 8√2) drops only 4–6% of objects: the cells cover 64% of the screen. It would need per-pixel water visibility, which exists only after the main pass (a frame late).
+- **`RECOMP_D3D9_RECLOSE=0`**: 40.8 vs 40.1 fps, within noise; the default was tuned on another map.
+
+Next steps with no loss of picture, by expected gain:
+1. **Particles once a frame.** The main walk and the reflection walk (same camera) both call `0059aef0` → effect → `005a2510` with the same `CShaderParticlesGeometry` node (the sink is the interface at node +0xc), and the node appends a second copy of the same data to its buffer (+0xe8). Replaying the first instead of evaluating again is about 10% of the frame; it needs the sink (+0xc, slots 0 and 8) and `00599710`/`00599490` worked out exactly.
+2. **Code generation.** XMM registers and flags in function locals, as `reg_cache` does for the general registers: the particles and all of the game's SSE code go through `c->xmm` and `c->eflags_*` in memory.
+3. **Vertex ranges from the index fill.** The native `homm5_ib_fill` knows each fill's base and nverts: pass them to d3d9 instead of scanning each draw's indices (3%).

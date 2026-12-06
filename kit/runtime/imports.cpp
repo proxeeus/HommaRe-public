@@ -30,6 +30,8 @@ struct Tramp {
     uint32_t calls = 0;
     // Entered without a scheduling checkpoint (see atomic_import).
     bool atomic = false;
+    // Runs in the guest's rounding mode (see fp_neutral_import).
+    bool fp_neutral = false;
 };
 
 // Imports whose callers have just set up state the call reads back, with no
@@ -39,6 +41,46 @@ struct Tramp {
 // message.
 bool atomic_import(const std::string &key) {
     return key == "user32.dll!CreateWindowExA" || key == "user32.dll!CreateWindowExW";
+}
+
+// Shims that run in whatever rounding mode the guest set: they copy state and
+// buffers and do no float arithmetic of their own whose last bit could show.
+// A guest that rounds other than to nearest (Heroes V: MXCSR set to truncate)
+// otherwise pays two FPCR writes per call, one to nearest on the way in and
+// one back on the way out, and the device methods below are tens of thousands
+// of calls a frame: 4.7% of the zoomed-out tilted map's main thread on an M2
+// Pro went to those two instructions.
+bool fp_neutral_import(const std::string &key) {
+    static const char *const keys[] = {
+        "d3d9.dll!IDirect3DDevice9::DrawIndexedPrimitive",
+        "d3d9.dll!IDirect3DDevice9::DrawPrimitive",
+        "d3d9.dll!IDirect3DDevice9::SetRenderState",
+        "d3d9.dll!IDirect3DDevice9::GetRenderState",
+        "d3d9.dll!IDirect3DDevice9::SetSamplerState",
+        "d3d9.dll!IDirect3DDevice9::SetTextureStageState",
+        "d3d9.dll!IDirect3DDevice9::SetTexture",
+        "d3d9.dll!IDirect3DDevice9::SetVertexShader",
+        "d3d9.dll!IDirect3DDevice9::SetPixelShader",
+        "d3d9.dll!IDirect3DDevice9::SetVertexShaderConstantF",
+        "d3d9.dll!IDirect3DDevice9::SetVertexShaderConstantI",
+        "d3d9.dll!IDirect3DDevice9::SetVertexShaderConstantB",
+        "d3d9.dll!IDirect3DDevice9::SetPixelShaderConstantF",
+        "d3d9.dll!IDirect3DDevice9::SetPixelShaderConstantI",
+        "d3d9.dll!IDirect3DDevice9::SetPixelShaderConstantB",
+        "d3d9.dll!IDirect3DDevice9::SetStreamSource",
+        "d3d9.dll!IDirect3DDevice9::SetIndices",
+        "d3d9.dll!IDirect3DDevice9::SetVertexDeclaration",
+        "d3d9.dll!IDirect3DDevice9::SetFVF",
+        "d3d9.dll!IDirect3DDevice9::SetScissorRect",
+        "d3d9.dll!IDirect3DVertexBuffer9::Lock",
+        "d3d9.dll!IDirect3DVertexBuffer9::Unlock",
+        "d3d9.dll!IDirect3DIndexBuffer9::Lock",
+        "d3d9.dll!IDirect3DIndexBuffer9::Unlock",
+    };
+    for (const char *k : keys)
+        if (key == k)
+            return true;
+    return false;
 }
 
 // Deliberately leaked: an atexit hook (RECOMP_IMPORT_STATS) reads these after
@@ -146,6 +188,7 @@ uint32_t imports_alloc_trampoline(const char *dll, const char *name, void (*fn)(
 
     Tramp t;
     t.atomic = atomic_import(k);
+    t.fp_neutral = fp_neutral_import(k);
     t.dll = dll ? dll : "?";
     t.name = name ? name : "?";
     t.desc = t.dll + "!" + t.name;
@@ -466,7 +509,8 @@ bool imports_dispatch(X86 *c, uint32_t target) {
     // guest set MXCSR to; the guest's mode, possibly a new one from
     // _control87, is back in force before translated code runs again (x86.h,
     // SSE rounding control).
-    const bool guest_directed = (c->mxcsr & 0x6000u) != 0;
+    const bool fp_neutral = tramps()[idx].fp_neutral;
+    const bool guest_directed = (c->mxcsr & 0x6000u) != 0 && !fp_neutral;
     if (RECOMP_UNLIKELY(guest_directed))
         recomp_fp_host();
 
@@ -500,7 +544,7 @@ bool imports_dispatch(X86 *c, uint32_t target) {
     // Read after the shim ran, so the pointer is into the table as it is now.
     if (g_return_observer)
         g_return_observer(label(), c->r[R_EAX]);
-    if (RECOMP_UNLIKELY(guest_directed || (c->mxcsr & 0x6000u) != 0))
+    if (RECOMP_UNLIKELY(!fp_neutral && (guest_directed || (c->mxcsr & 0x6000u) != 0)))
         recomp_fp_guest(c);
     if (trace)
         log_msg(2, "<- %s (eax=%08x)", label(), c->r[R_EAX]);
@@ -568,6 +612,21 @@ void recomp_callback_reset(X86 *c) {
         }
 }
 
+// The jump back to guest_call leaves the signal mask alone: setjmp and
+// longjmp save and restore it with a system call each (and longjmp returns
+// through sigreturn), three on every guest call from native code - which
+// the scene's native replacements make per skinned part and per draw. No
+// signal handler runs guest code (the write-tracking fault handler only
+// reopens pages; the fatal one ends the process), so nothing jumps here
+// with the mask changed.
+#if defined(_WIN32)
+#define CALLBACK_SETJMP setjmp
+#define CALLBACK_LONGJMP longjmp
+#else
+#define CALLBACK_SETJMP _setjmp
+#define CALLBACK_LONGJMP _longjmp
+#endif
+
 void recomp_callback_return(X86 *c) {
     if (callbacks.stack.empty())
         return;
@@ -580,7 +639,7 @@ void recomp_callback_return(X86 *c) {
         return;
     mods_hooks_unwind_to_esp(call->return_sp);
     recomp_profile_truncate(call->profile_depth);
-    longjmp(call->env, 1);
+    CALLBACK_LONGJMP(call->env, 1);
 }
 
 uint32_t guest_call(X86 *c, uint32_t fn, const uint32_t *args, int nargs) {
@@ -603,7 +662,12 @@ uint32_t guest_call(X86 *c, uint32_t fn, const uint32_t *args, int nargs) {
     // its own mode back however the callback ends.
     const unsigned caller_rc = recomp_host_rc();
     recomp_fp_guest(c);
-    if (!setjmp(call->env))
+    // The callee's RET to the sentinel returns at once (game.toml ret_hint),
+    // and recomp_run with it; only another way out - an unwind past the
+    // callee, a callee translated without the hint - comes back through
+    // recomp_callback_return's jump. Before, every call ended in that jump.
+    c->ret_expect = GUEST_RETURN_SENTINEL;
+    if (!CALLBACK_SETJMP(call->env))
         recomp_run(c, fn);
     if (recomp_host_rc() != caller_rc)
         recomp_host_set_rc(caller_rc);

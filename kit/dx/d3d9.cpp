@@ -31,6 +31,9 @@
 #include "d3d9_volume.h"
 #include "host_d9.h"
 #include <unordered_map>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <map>
 #if defined(__APPLE__) || defined(__linux__)
 #define D9_PAGE_PROTECT 1
@@ -77,9 +80,14 @@ static const uint32_t D3D_OK9 = 0u;
 static const uint32_t D3DERR_NOTAVAILABLE = MAKE_D3DHRESULT(2154);
 static const uint32_t D3DERR_INVALIDCALL = MAKE_D3DHRESULT(2156);
 // The draw limits this device reports in its caps (GetDeviceCaps) and enforces in the four draw calls (Test155):
-// one definition, so what the guest is told and what is enforced cannot drift apart.
+// one definition, so what the guest is told and what is enforced cannot drift apart. MaxVertexIndex is what the
+// Direct3D 9 hardware of the time reported (GeForce 8 and later: 0xffffff, with 0xfffff primitives). At 0xfffff,
+// Tribes of the East's scene vertex pool enlarged past 2^20 vertices (native/scene.c) had one draw refused, and
+// the game answers a failed DrawIndexedPrimitive by giving up base offsets in its index fill for good (00508e30
+// sets 010f7898): from then on every fill flushes the batch, one draw per piece of geometry. On the zoomed-out
+// tilted map that was 7100 draws a frame; batched as the game means to, 2000.
 static const uint32_t D9_MAX_PRIMITIVE_COUNT = 1048575;
-static const uint32_t D9_MAX_VERTEX_INDEX = 1048575;
+static const uint32_t D9_MAX_VERTEX_INDEX = 16777215;
 static const uint32_t D3DERR_WASSTILLDRAWING = MAKE_D3DHRESULT(540);
 static const uint32_t D3DERR_NOTFOUND9 = MAKE_D3DHRESULT(2150);
 static const uint32_t D3DLOCK_DONOTWAIT = 0x4000u;
@@ -2039,6 +2047,22 @@ struct PageMask {
         const uint32_t k = page - first;
         return k < n && (bits[k >> 6] >> (k & 63) & 1);
     }
+    // The first page at or after `page` the draw reads, or UINT32_MAX.
+    uint32_t next(uint32_t page) const {
+        uint32_t k = page < first ? 0 : page - first;
+        if (k >= n)
+            return UINT32_MAX;
+        uint32_t w = k >> 6;
+        const uint32_t nw = (n + 63) >> 6;
+        uint64_t m = bits[w] & (~0ull << (k & 63));
+        while (!m) {
+            if (++w >= nw)
+                return UINT32_MAX;
+            m = bits[w];
+        }
+        k = (w << 6) + (uint32_t)__builtin_ctzll(m);
+        return k < n ? first + k : UINT32_MAX;
+    }
 };
 static void gpu_sync_buffer_range_(ComObj *b, uint64_t lo, uint64_t hi, const PageMask *mask);
 static void gpu_sync_buffer_range(ComObj *b, uint64_t lo, uint64_t hi, const PageMask *mask = nullptr) {
@@ -2092,11 +2116,21 @@ static void gpu_sync_buffer_range_(ComObj *b, uint64_t lo, uint64_t hi, const Pa
     }();
     const bool runs = runs_on && m.defined && m.dirty_hi <= m.dirty_lo;
     uint32_t run_lo = 0, run_hi = 0;
-    for (uint32_t p = (uint32_t)lo & ~(page - 1); p < hi; p += page) {
-        if (mask && !mask->has(p / page)) {
-            g_sync_stats.unread++;
-            continue; // no vertex the draw reads is on it: its next reader syncs it
-        }
+    // With a mask, only the pages it holds: a draw batched from all over a
+    // 70 MB pool spans some 17000 pages, of which its vertices are on a few
+    // dozen; one test per page of the span was most of the sync's time. A page
+    // left out holds no vertex the draw reads: its next reader syncs it.
+    auto visit = [&](uint64_t from) -> uint64_t {
+        if (!mask)
+            return from;
+        const uint32_t q = mask->next((uint32_t)(from / page));
+        return q == UINT32_MAX ? UINT64_MAX : (uint64_t)q * page;
+    };
+    const uint64_t span_first = lo & ~(uint64_t)(page - 1);
+    uint32_t visited = 0;
+    for (uint64_t pp = visit(span_first); pp < hi; pp = visit(pp + page)) {
+        const uint32_t p = (uint32_t)pp;
+        ++visited;
         uint32_t n = std::min(page, total - p);
         uint32_t &stamp = m.verified[p / page];
         uint32_t s0 = p; // the bytes this draw syncs: the page, or less (below)
@@ -2213,6 +2247,8 @@ static void gpu_sync_buffer_range_(ComObj *b, uint64_t lo, uint64_t hi, const Pa
     }
     if (run_hi > run_lo)
         gpu_upload_run(b, m, run_lo, run_hi);
+    if (mask)
+        g_sync_stats.unread += (uint32_t)((hi - span_first + page - 1) / page) - visited;
     gpu_sync_buffer(b);
     // RECOMP_D3D9_SYNC_VERIFY=1: the host copy (what the GPU's holds) must now
     // equal the guest's over every byte the draw reads.
@@ -2255,6 +2291,93 @@ static ComObj *g_draw_ib = nullptr;
 static uint32_t g_draw_istart = 0, g_draw_icount = 0, g_draw_isize = 2;
 static bool g_draw_iscanned = false;
 static uint32_t g_draw_imin = 0, g_draw_imax = 0;
+// The 64-vertex blocks of index values the draw reaches, made in the same pass
+// as its span: bit b of g_draw_blk for index values [64b, 64b + 64). Words
+// [g_draw_blk_lo, g_draw_blk_hi] hold this draw's bits; the next scan clears
+// them. draw_page_mask turns them into each stream's pages: one pass over the
+// indices a draw, not one for the span and another per stream for the pages.
+static std::vector<uint64_t> g_draw_blk;
+static uint32_t g_draw_blk_lo = 1, g_draw_blk_hi = 0;
+static bool g_draw_blk_ok = false;
+template <typename Index>
+static void draw_index_scan(const Index *ix, uint32_t count) {
+    uint32_t mn = UINT32_MAX, mx = 0, last = UINT32_MAX;
+    uint64_t *blk = g_draw_blk.data();
+    const uint32_t words = (uint32_t)g_draw_blk.size();
+    bool ok = true;
+    auto mark = [&](uint32_t b) {
+        if (b == last)
+            return;
+        last = b;
+        if ((b >> 6) < words)
+            blk[b >> 6] |= 1ull << (b & 63);
+        else
+            ok = false;
+    };
+    uint32_t i = 0;
+#if defined(__aarch64__)
+    // Sixteen indices at a time: a batched mesh's indices stay within a few
+    // blocks, so a group whose least and greatest are at most four blocks
+    // apart marks those blocks whole (the ones between can only be more than
+    // it reads); a wider group marks index by index.
+    if (sizeof(Index) == 4) {
+        const uint32_t *x = (const uint32_t *)ix;
+        uint32x4_t vmn = vdupq_n_u32(UINT32_MAX), vmx = vdupq_n_u32(0);
+        for (; i + 16 <= count; i += 16) {
+            const uint32x4_t a = vld1q_u32(x + i), b = vld1q_u32(x + i + 4), c = vld1q_u32(x + i + 8),
+                             d = vld1q_u32(x + i + 12);
+            const uint32x4_t gmn = vminq_u32(vminq_u32(a, b), vminq_u32(c, d));
+            const uint32x4_t gmx = vmaxq_u32(vmaxq_u32(a, b), vmaxq_u32(c, d));
+            vmn = vminq_u32(vmn, gmn);
+            vmx = vmaxq_u32(vmx, gmx);
+            const uint32_t lo = vminvq_u32(gmn) >> 6, hi = vmaxvq_u32(gmx) >> 6;
+            if (hi - lo < 4) {
+                for (uint32_t k = lo; k <= hi; ++k)
+                    mark(k);
+            } else {
+                for (uint32_t k = 0; k < 16; ++k)
+                    mark(x[i + k] >> 6);
+            }
+        }
+        mn = vminvq_u32(vmn);
+        mx = vmaxvq_u32(vmx);
+    } else {
+        const uint16_t *x = (const uint16_t *)ix;
+        uint16x8_t vmn = vdupq_n_u16(UINT16_MAX), vmx = vdupq_n_u16(0);
+        for (; i + 16 <= count; i += 16) {
+            const uint16x8_t a = vld1q_u16(x + i), b = vld1q_u16(x + i + 8);
+            const uint16x8_t gmn = vminq_u16(a, b), gmx = vmaxq_u16(a, b);
+            vmn = vminq_u16(vmn, gmn);
+            vmx = vmaxq_u16(vmx, gmx);
+            const uint32_t lo = (uint32_t)vminvq_u16(gmn) >> 6, hi = (uint32_t)vmaxvq_u16(gmx) >> 6;
+            if (hi - lo < 4) {
+                for (uint32_t k = lo; k <= hi; ++k)
+                    mark(k);
+            } else {
+                for (uint32_t k = 0; k < 16; ++k)
+                    mark((uint32_t)x[i + k] >> 6);
+            }
+        }
+        if (i) {
+            mn = vminvq_u16(vmn);
+            mx = vmaxvq_u16(vmx);
+        }
+    }
+#endif
+    for (; i < count; ++i) {
+        const uint32_t v = ix[i];
+        mn = std::min(mn, v);
+        mx = std::max(mx, v);
+        mark(v >> 6);
+    }
+    g_draw_imin = mn;
+    g_draw_imax = mx;
+    if (mn <= mx) {
+        g_draw_blk_lo = mn >> 12;
+        g_draw_blk_hi = std::min(mx >> 12, words - 1);
+    }
+    g_draw_blk_ok = ok && mn <= mx;
+}
 static bool draw_index_span(uint32_t *mn, uint32_t *mx) {
     if (!g_draw_ib || !g_draw_icount)
         return false;
@@ -2262,6 +2385,13 @@ static bool draw_index_span(uint32_t *mn, uint32_t *mx) {
         g_draw_iscanned = true;
         g_draw_imin = UINT32_MAX;
         g_draw_imax = 0;
+        if (g_draw_blk.empty())
+            g_draw_blk.assign(((uint64_t)D9_MAX_VERTEX_INDEX + 1 + 4095) / 4096, 0);
+        if (g_draw_blk_lo <= g_draw_blk_hi)
+            memset(&g_draw_blk[g_draw_blk_lo], 0, (size_t)(g_draw_blk_hi - g_draw_blk_lo + 1) * 8);
+        g_draw_blk_lo = 1;
+        g_draw_blk_hi = 0;
+        g_draw_blk_ok = false;
         ComObj *ib = g_draw_ib;
         const uint64_t total = ib->blob.size();
         const uint64_t a = (uint64_t)g_draw_istart * g_draw_isize;
@@ -2270,22 +2400,10 @@ static bool draw_index_span(uint32_t *mn, uint32_t *mx) {
             return false;
         // The guest copy is authoritative for a lazy buffer; otherwise the two agree.
         const uint8_t *src = ib->pixels ? gm_ptr(ib->pixels) : ib->blob.data();
-        if (g_draw_isize == 4) {
-            const uint32_t *ix = (const uint32_t *)(src + a);
-            for (uint32_t i = 0; i < g_draw_icount; ++i) {
-                g_draw_imin = std::min(g_draw_imin, ix[i]);
-                g_draw_imax = std::max(g_draw_imax, ix[i]);
-            }
-        } else {
-            const uint16_t *ix = (const uint16_t *)(src + a);
-            uint16_t lo16 = 0xffff, hi16 = 0;
-            for (uint32_t i = 0; i < g_draw_icount; ++i) {
-                lo16 = std::min(lo16, ix[i]);
-                hi16 = std::max(hi16, ix[i]);
-            }
-            g_draw_imin = lo16;
-            g_draw_imax = hi16;
-        }
+        if (g_draw_isize == 4)
+            draw_index_scan((const uint32_t *)(src + a), g_draw_icount);
+        else
+            draw_index_scan((const uint16_t *)(src + a), g_draw_icount);
     }
     if (g_draw_imin > g_draw_imax)
         return false;
@@ -2310,32 +2428,32 @@ static bool draw_page_mask(uint64_t lo, uint64_t hi, uint32_t offset, uint32_t s
     const uint32_t page = 0x1000u;
     if (!on || !g_draw_ib || !g_draw_icount || !stride || stride > page || hi <= lo || hi - lo <= 16ull * page)
         return false;
-    ComObj *ib = g_draw_ib;
-    const uint64_t a = (uint64_t)g_draw_istart * g_draw_isize;
-    if (a + (uint64_t)g_draw_icount * g_draw_isize > ib->blob.size())
+    uint32_t imin, imax;
+    if (!draw_index_span(&imin, &imax) || !g_draw_blk_ok)
         return false;
     const uint32_t first = (uint32_t)(lo / page), n = (uint32_t)((hi - 1) / page) - first + 1;
     static std::vector<uint64_t> bits;
     bits.assign((n + 63) / 64, 0);
-    const uint8_t *src = ib->pixels ? gm_ptr(ib->pixels) : ib->blob.data();
     const int64_t base = (int64_t)offset + (int64_t)g_draw_vbase * stride;
-    auto mark = [&](uint32_t ix) {
-        const int64_t v = base + (int64_t)ix * stride;
-        if (v < (int64_t)lo || v >= (int64_t)hi)
-            return;
-        const uint32_t k0 = (uint32_t)((uint64_t)v / page) - first;
-        const uint32_t k1 = (uint32_t)(std::min<uint64_t>((uint64_t)v + stride, hi) - 1) / page - first;
-        bits[k0 >> 6] |= 1ull << (k0 & 63);
-        bits[k1 >> 6] |= 1ull << (k1 & 63);
-    };
-    if (g_draw_isize == 4) {
-        const uint32_t *ix = (const uint32_t *)(src + a);
-        for (uint32_t i = 0; i < g_draw_icount; ++i)
-            mark(ix[i]);
-    } else {
-        const uint16_t *ix = (const uint16_t *)(src + a);
-        for (uint32_t i = 0; i < g_draw_icount; ++i)
-            mark(ix[i]);
+    const int64_t block_bytes = 64ll * stride;
+    // A block's 64 vertices, clipped to the span: the pages they are on. A
+    // block the indices reach only in part marks a page or so more than they
+    // read, which a draw syncs in excess, never short.
+    for (uint32_t w = g_draw_blk_lo; w <= g_draw_blk_hi; ++w) {
+        uint64_t m = g_draw_blk[w];
+        while (m) {
+            const uint32_t blk = (w << 6) + (uint32_t)__builtin_ctzll(m);
+            m &= m - 1;
+            int64_t v0 = base + (int64_t)blk * block_bytes, v1 = v0 + block_bytes;
+            v0 = std::max<int64_t>(v0, (int64_t)lo);
+            v1 = std::min<int64_t>(v1, (int64_t)hi);
+            if (v1 <= v0)
+                continue;
+            const uint32_t k0 = (uint32_t)((uint64_t)v0 / page) - first;
+            const uint32_t k1 = (uint32_t)((uint64_t)(v1 - 1) / page) - first;
+            for (uint32_t k = k0; k <= k1; ++k)
+                bits[k >> 6] |= 1ull << (k & 63);
+        }
     }
     out->first = first;
     out->n = n;

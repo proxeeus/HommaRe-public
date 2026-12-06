@@ -38,13 +38,18 @@
  * indices), tris, base, nverts, mode; RET 0x14). Appends 3*tris indices
  * src[i] + base (0 under the "no base" flag) to the ring entry's locked index
  * buffer at this+0x10 (triangles) and keeps the fields DrawIndexedPrimitive
- * reads. The native path is the common call: the mode unchanged, no flag,
- * the entry already locked and room for every triangle - one chunk, no guest
- * call. Anything else (a flush, the ring's end, a Lock) runs the original.
- * 3.3% of the zoomed-out ToE map's main thread translated (the MMX loop with
- * its registers in memory). */
+ * reads. The native path is every call whose triangles fit in what the ring
+ * has left: one chunk. A mode other than the batch's first flushes the batch
+ * (00508e30: its DrawIndexedPrimitive, the Unlock), and an entry not locked
+ * - after every flush - is locked (NOOVERWRITE) and noted (0050ba90): the
+ * native path makes those calls as the original's CALLs do, then the copy.
+ * The ring's end (a Lock with DISCARD and SetIndices) runs the original.
+ * Before the flush and lock were native, a draw's first fill always ran the
+ * translated original (the MMX loop with its registers in memory): 4.4% of
+ * the zoomed-out tilted ToE map's main thread. */
 typedef struct {
-    uint32_t self, src, tris, base, nverts, entry, pos, dst;
+    uint32_t self, src, tris, base, nverts, mode, entry, pos, dst;
+    int flush, lock;
 } IbFill;
 
 /* Whether this call is the native path's, and its operands. */
@@ -55,30 +60,115 @@ static int ib_fill_plan(const X86 *c, IbFill *f) {
     f->tris = rd32(E + 8u);
     f->base = rd32(E + 12u);
     f->nverts = rd32(E + 16u);
+    f->mode = rd32(E + 20u);
     const int32_t n = (int32_t)(rd32(self + 8u) - rd32(self + 4u)) >> 2;
-    if (n <= 0 || (int32_t)f->tris <= 0 || rd32(E + 20u) != rd32(self + 0x2cu) ||
-        rd8(HOMM5_IB_NOBASE) != 0)
+    if (n <= 0 || (int32_t)f->tris <= 0 || rd8(HOMM5_IB_NOBASE) != 0)
         return 0;
     const int32_t idx = (int32_t)rd32(self + 0x28u) % n; /* IDIV's remainder */
     f->entry = rd32(rd32(self + 4u) + (uint32_t)idx * 4u);
     f->pos = rd32(self + 0x10u);
-    if ((int32_t)(rd32(self + 0x14u) - f->pos) < (int32_t)f->tris)
+    f->flush = f->mode != rd32(self + 0x2cu);
+    const uint32_t end = rd32(self + 0x14u);
+#ifdef HOMM5_IB_FLUSH
+    if (f->flush) {
+        if (!f->entry)
+            return 0;
+        /* 00508e30 makes the position even, or moves it to the end with
+         * fewer than 500 triangles left. */
+        f->pos = (f->pos + 1u) & ~1u;
+        if ((int32_t)(end - f->pos) < 500)
+            f->pos = end;
+    }
+#else
+    if (f->flush)
+        return 0;
+#endif
+    if ((int32_t)(end - f->pos) < (int32_t)f->tris)
         return 0; /* more than the ring has left: the original's loop */
     const uint32_t locked = rd32(f->entry + 0x10u);
-    if (!locked)
+    f->lock = f->flush || !locked; /* the flush unlocks */
+#ifndef HOMM5_IB_FLUSH
+    if (f->lock)
         return 0;
+#endif
     f->dst = locked + f->pos * 12u;
-    /* The original reads 4 indices before it writes them: an overlap would
-     * read what it wrote. Never seen; left to it. */
-    const uint64_t s0 = f->src, s1 = s0 + (uint64_t)f->tris * 6u, d0 = f->dst,
-                   d1 = d0 + (uint64_t)f->tris * 12u;
-    if (s0 < d1 && d0 < s1)
-        return 0;
     return 1;
 }
 
+/* The original reads 4 indices before it writes them: an overlap would read
+ * what it wrote. Never seen; left to the original when it is known before
+ * the calls, and copied one index at a time as the original would after. */
+static int ib_fill_overlaps(const IbFill *f) {
+    const uint64_t s0 = f->src, s1 = s0 + (uint64_t)f->tris * 6u, d0 = f->dst,
+                   d1 = d0 + (uint64_t)f->tris * 12u;
+    return s0 < d1 && d0 < s1;
+}
+
+#ifdef HOMM5_IB_FLUSH
+/* The calls before the copy, as the original's CALLs make them: its frame
+ * and registers at each (EBP its frame, EBX this, ESI and EDI saved under
+ * the locals), the return address it pushes. The callees keep EBX, ESI, EDI
+ * and EBP. */
+static void ib_fill_calls(X86 *c, IbFill *f) {
+    const uint32_t E = c->r[4], ebp = c->r[5], ebx = c->r[3], esi = c->r[6], edi = c->r[7];
+    wr32(E - 4u, ebp);      /* PUSH EBP; MOV EBP,ESP */
+    wr32(E - 0x20u, f->self); /* [EBP-0x1c] */
+    wr32(E - 8u, f->entry); /* [EBP-4] */
+    wr32(E - 0x24u, ebx);   /* PUSH EBX */
+    wr32(E - 0x28u, esi);   /* PUSH ESI */
+    c->r[5] = E - 4u;
+    c->r[3] = f->self;
+    if (f->flush) {
+        /* MOV ECX,EBX; CALL 00508e30; MOV [EBX+0x2c],ESI */
+        c->r[1] = f->self;
+        c->r[2] = f->entry;
+        c->r[6] = f->mode;
+        c->r[4] = E - 0x2cu;
+        wr32(E - 0x2cu, HOMM5_IB_FLUSH_RET);
+        c->ret_expect = HOMM5_IB_FLUSH_RET;
+        HOMM5_IB_FLUSH(c);
+        wr32(f->self + 0x2cu, f->mode);
+    }
+    if (f->lock) {
+        /* PUSH EDI; [EBP+0x18] = 0x1000; then the entry's IB Lock(0, 0,
+         * &entry->locked, NOOVERWRITE) and 0050ba90(locked, entry+0x14). */
+        wr32(E - 0x2cu, edi);
+        wr32(E + 0x14u, 0x1000u);
+        const uint32_t ib = rd32(f->entry + 0xcu), fn = rd32(rd32(ib) + 0x2cu);
+        uint32_t sp = E - 0x30u;
+        sp -= 4u, wr32(sp, 0x1000u);
+        sp -= 4u, wr32(sp, f->entry + 0x10u);
+        sp -= 4u, wr32(sp, 0u);
+        sp -= 4u, wr32(sp, 0u);
+        sp -= 4u, wr32(sp, ib);
+        sp -= 4u, wr32(sp, HOMM5_IB_LOCK_RET);
+        c->r[0] = ib;
+        c->r[1] = rd32(ib);
+        c->r[2] = f->entry + 0x10u;
+        c->r[6] = f->entry;
+        c->r[4] = sp;
+        c->ret_expect = HOMM5_IB_LOCK_RET;
+        recomp_call(c, fn);
+        c->r[1] = rd32(f->entry + 0x10u);
+        c->r[2] = rd32(f->entry + 0x14u);
+        c->r[4] = E - 0x34u;
+        wr32(E - 0x34u, HOMM5_IB_LOCK_NOTE_RET);
+        c->ret_expect = HOMM5_IB_LOCK_NOTE_RET;
+        HOMM5_IB_LOCK_NOTE(c);
+        f->dst = rd32(f->entry + 0x10u) + f->pos * 12u;
+    }
+    c->r[3] = ebx;
+    c->r[4] = E;
+    c->r[5] = ebp;
+    c->r[6] = esi;
+    c->r[7] = edi;
+}
+#endif
+
 static void ib_fill_compute(X86 *c, const IbFill *f) {
-    const uint32_t E = c->r[4], k = f->tris, cnt = 3u * k, add = f->base;
+    const uint32_t E = c->r[4], k = f->tris, cnt = 3u * k;
+    /* A failed DrawIndexedPrimitive in the flush sets the "no base" flag. */
+    const uint32_t add = rd8(HOMM5_IB_NOBASE) ? 0u : f->base;
     /* The stack frame: PUSH EBP, SUB ESP,0x1c, PUSH EBX, PUSH ESI, PUSH EDI
      * and the locals, as the original leaves them. */
     wr32(E - 4u, c->r[5]);
@@ -104,12 +194,14 @@ static void ib_fill_compute(X86 *c, const IbFill *f) {
     /* dst[i] = src[i] + add: PUNPCKLWD/HWD with zero and PADDD, 8 at a time. */
     const uint16_t *s = (const uint16_t *)(g_mem + f->src);
     uint8_t *d = g_mem + f->dst;
-    const uint32x4_t vadd = vdupq_n_u32(add);
     uint32_t i = 0;
-    for (; i + 8 <= cnt; i += 8) {
-        const uint16x8_t v = vld1q_u16(s + i);
-        vst1q_u8(d + i * 4u, vreinterpretq_u8_u32(vaddw_u16(vadd, vget_low_u16(v))));
-        vst1q_u8(d + i * 4u + 16u, vreinterpretq_u8_u32(vaddw_u16(vadd, vget_high_u16(v))));
+    if (!ib_fill_overlaps(f)) {
+        const uint32x4_t vadd = vdupq_n_u32(add);
+        for (; i + 8 <= cnt; i += 8) {
+            const uint16x8_t v = vld1q_u16(s + i);
+            vst1q_u8(d + i * 4u, vreinterpretq_u8_u32(vaddw_u16(vadd, vget_low_u16(v))));
+            vst1q_u8(d + i * 4u + 16u, vreinterpretq_u8_u32(vaddw_u16(vadd, vget_high_u16(v))));
+        }
     }
     for (; i < cnt; ++i) {
         const uint32_t x = (uint32_t)s[i] + add;
@@ -147,28 +239,26 @@ void homm5_ib_fill(X86 *c) {
         HOMM5_IB_FILL_ORIG(c);
         return;
     }
-    static unsigned long long calls, fast, fast_tris, tris;
     IbFill f;
-    const int plan = ib_fill_plan(c, &f);
-    tris += f.tris;
-    fast += plan;
-    fast_tris += plan ? f.tris : 0;
-    if ((++calls & ((1ull << 23) - 1)) == 0)
-        fprintf(stderr, "[ib] %llu calls, %.1f%% native (%.1f%% of the triangles)\n", calls,
-                100.0 * (double)fast / (double)calls, 100.0 * (double)fast_tris / (double)tris);
-    if (!plan) {
+    /* An overlap known before the calls goes to the original whole. */
+    if (!ib_fill_plan(c, &f) || (!f.lock && ib_fill_overlaps(&f))) {
         HOMM5_IB_FILL_ORIG(c);
         return;
     }
     const uint32_t E = c->r[4], ret_exp = c->ret_expect;
     if (m != NC_CHECK) {
+#ifdef HOMM5_IB_FLUSH
+        if (f.flush || f.lock)
+            ib_fill_calls(c, &f);
+#endif
         ib_fill_compute(c, &f);
         if (c->eip != ret_exp)
             recomp_return(c);
         return;
     }
     static NcCheck k = {"ib", 0, 0, 0};
-    if (rd32(E) != ret_exp) {
+    /* The flush and the Lock reach the device: only the copy is checked. */
+    if (rd32(E) != ret_exp || f.flush || f.lock) {
         ++k.skipped;
         HOMM5_IB_FILL_ORIG(c);
         return;

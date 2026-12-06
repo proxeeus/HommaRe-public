@@ -176,6 +176,17 @@ void fn_00557470(X86 *c);
  * and its "no base" flag (0x011375e8 there). */
 #define HOMM5_IB_FILL_ORIG fn_00507290
 #define HOMM5_IB_NOBASE 0x010f7898u
+/* What the fill calls before it writes: the batch's flush 00508e30 on a mode
+ * change (the base game's 0060ee00), the index buffer's Lock when the entry
+ * is not locked and 0050ba90, which notes the locked pointer; with the
+ * addresses each CALL returns to in 00507290. */
+void fn_00508e30(X86 *c);
+void fn_0050ba90(X86 *c);
+#define HOMM5_IB_FLUSH fn_00508e30
+#define HOMM5_IB_FLUSH_RET 0x005072d5u
+#define HOMM5_IB_LOCK_RET 0x005073ebu
+#define HOMM5_IB_LOCK_NOTE fn_0050ba90
+#define HOMM5_IB_LOCK_NOTE_RET 0x005073f6u
 
 /* native/scene.c: the cull tests (the base game's 00a1a680, 00a1a9f0, 00a1ab50)
  * and the sign mask they XOR with (four 0x80000000). */

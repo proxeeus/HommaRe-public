@@ -108,6 +108,12 @@ instruction_patches = [
   # the code tests only for 2 (short spell list) and above 3 (Heroic block),
   # and retreat follows the difficulty, not the level.
   { at = 0x00d7e54f, text = "JMP 0x00d7e580" },
+  # When an AI hero visits its own town (00d16920), 00d18bc0 may leave it there
+  # as the garrison (CSwapTownHeroes). It ran only when the difficulty's
+  # ConsiderGarrisoningHeroToImportantTown (+0x38) was 0, which it is on Easy and
+  # Normal; Hard and Heroic set it to 1 and never garrisoned this way. Nothing
+  # else reads the field. Garrison when it is set.
+  { at = 0x00d18c38, text = "JZ 0x00d18de2" },
 ]
 
 # RAD Game Tools' Granny 2 (bin/granny2.dll, VC6, 2004): models and skeletal

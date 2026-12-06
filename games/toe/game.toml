@@ -77,6 +77,30 @@ fixed_guest_base = true
 ret_hint = true
 lean_calls = true
 
+# Combat AI fixes: each patch replaces one instruction's text and keeps its
+# address. The original bytes still set each instruction's length, so a
+# shorter replacement falls through to the next listed instruction.
+instruction_patches = [
+  # The combat score (00d73550) picks the weights block by mode
+  # (0 Normal, 1 Kamikaze, 2 PowerSaving; RPGStats+0xb50). The compiled switch
+  # has no breaks: case 1 and case 0 fall into the next case's getter, and only
+  # the last LEA survives. So every mode used PowerSavingMode (+0x80).
+  # EBP is 0 here (XOR at 00d73692). Each fall-through now takes 0x20 off it,
+  # so the LEA gives Kamikaze +0x40, Normal +0x60 and PowerSaving +0x80.
+  # The third CALL still loads the base into EAX.
+  { at = 0x00d736a4, text = "SUB EBP,0x20" },
+  { at = 0x00d736a9, text = "SUB EBP,0x20" },
+  { at = 0x00d736b3, text = "LEA EBP,[EAX + EBP*0x1 + 0x80]" },
+  # The retreat check (00bb6db0) gets two flag pointers: retreat (ECX) and
+  # surrender (EDX), and surrender sits right after retreat in both callers.
+  # The game reads them the same way in visual combat (006521d0) and quick
+  # combat (00c5b910): retreat means "leave combat"; surrender then picks
+  # surrender (3) over flight (2). The surrender branch (a power ratio under
+  # min(0.16, t)) set only retreat, so the AI fled where it meant to pay, and
+  # no path ever set surrender. Set both bytes.
+  { at = 0x00bb722e, text = "MOV word ptr [EAX],0x101" },
+]
+
 # RAD Game Tools' Granny 2 (bin/granny2.dll, VC6, 2004): models and skeletal
 # animation; H5_Game.exe imports 46 of its 772 exports. Translated like the
 # game. It imports only KERNEL32 and MessageBoxA.

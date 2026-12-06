@@ -228,6 +228,56 @@ void homm5_pool_alloc(X86 *c) {
     d3d9_prewrite(vb, rd32(r + 0x1cu) * stride, rd32(r + 0x24u) * stride);
 }
 
+#ifdef HOMM5_POOL_CREATE_ORIG
+/* ---- 00504d30: a vertex pool's creation (Tribes of the East) -----------
+ * (CLinearBuffer<CVB, CUserGeometry>; thiscall, this the pool, then the
+ * vertex count, the stride, the vertex format and the usage; RET 0x10). The
+ * scene's pool of format 5 (00501a40) is asked for 0xc0000 vertices of 32
+ * bytes, 24 MB, rounded up to the size class 832040 (the classes are
+ * Fibonacci numbers, in the table at HOMM5_POOL_CLASSES). The map camera at
+ * its farthest and flattest (pitch -30, distance 69: the game's own limits)
+ * sees more geometry than that holds: 00507840 then evicts - it ages every
+ * range by five frames and takes a plain Lock, which waits for the GPU - and
+ * once it has started, each frame refills what the last one evicted: five
+ * evictions a frame, 3 to 9 frames a second. Asked for 2.6 times as much,
+ * the pool holds that view without one, 32 frames a second. The
+ * creation itself is the game's; when the bigger buffer cannot be made, the
+ * game's own retry (two thirds each time) asks for less, which goes through
+ * unchanged. RECOMP_HOMM5_POOL_VERTS=n asks for n vertices instead (0 or
+ * 786432: the game's). */
+#ifndef HOMM5_POOL_VERTS_DEFAULT
+#define HOMM5_POOL_VERTS_DEFAULT 2178309u /* the size class 2.6 times the game's */
+#endif
+void HOMM5_POOL_CREATE_ORIG(X86 *c);
+void homm5_pool_create(X86 *c) {
+    const uint32_t E = c->r[4];
+    if (rd32(E + 4u) == 0xc0000u && rd32(E + 8u) == 0x20u && rd32(E + 12u) == 5u) {
+        uint32_t want = HOMM5_POOL_VERTS_DEFAULT;
+        const char *v = getenv("RECOMP_HOMM5_POOL_VERTS");
+        if (v && *v)
+            want = (uint32_t)strtoul(v, NULL, 0);
+        /* The constructor walks the classes up to the first not below the
+         * count: never ask past the largest. */
+        uint32_t top = 0;
+        for (uint32_t i = 0; i < 64; ++i) {
+            const uint32_t s = rd32(HOMM5_POOL_CLASSES + 4u * i);
+            if ((int32_t)s <= (int32_t)top)
+                break;
+            top = s;
+            if (s >= want)
+                break;
+        }
+        if (want > 0xc0000u && top > 0xc0000u) {
+            const uint32_t n = want < top ? want : top;
+            wr32(E + 4u, n);
+            fprintf(stderr, "[scene] the scene's vertex pool: %u vertices asked for, not 786432 (largest class %u)\n",
+                    n, top);
+        }
+    }
+    HOMM5_POOL_CREATE_ORIG(c);
+}
+#endif
+
 /* ---- The cull tests: a sphere against the culler's planes -----------------
  * 00966e10, 00967180, 009672e0 (the base game's 00a1a680, 00a1a9f0,
  * 00a1ab50; thiscall, this the camera's culler, a pointer to {x, y, z, r};

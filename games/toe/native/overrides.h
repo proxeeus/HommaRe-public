@@ -154,6 +154,11 @@ void homm5_cull_object(X86 *c);
 void homm5_pool_alloc(X86 *c);
 #define FN_00507840 homm5_pool_alloc
 
+/* 00504d30: a vertex pool's creation, which asks for a bigger scene pool
+ * (format 5) than the game's 24 MB; native/scene.c. */
+void homm5_pool_create(X86 *c);
+#define FN_00504d30 homm5_pool_create
+
 /* 00519620: CGameView::Draw. native/render_split.c marks the end of the frame's 3D
  * world for the host (host_render_scene_end). */
 void homm5_game_view_draw(X86 *c);

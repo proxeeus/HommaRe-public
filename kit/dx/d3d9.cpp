@@ -105,6 +105,13 @@ static struct {
     bool written[5] = {};
     int check = 0;
     uint64_t presents = 0;
+    // A Lock of the vertex buffer that is not NOOVERWRITE (Heroes V's pool,
+    // short of room, ages every block and takes a plain Lock, which on D3D9
+    // waits for the GPU, then hands out ranges drawn earlier in the frame):
+    // the next write to buffer 0, the map from those vertices to their slots,
+    // goes to a fresh copy, as the vertices themselves do (gpu_upload_run).
+    // In place, the draws already queued read the new owners' entries.
+    bool renew = false;
 } g_vfetch;
 
 // One scratch block for structures a method fills in for the guest.
@@ -799,6 +806,7 @@ static struct {
     uint64_t changed_bytes, ib_bytes;  // of the bytes compared: changed / in index buffers
     uint64_t recloses, ahead_opened, sticky_kept, verify_bad; // the switches below prot_fault
     uint64_t prewritten;               // pages opened by d3d9_prewrite
+    uint64_t unread;                   // pages in a draw's index span its indices miss
 } g_sync_stats;
 static void sync_stats_faults();
 static bool sync_stats_on() {
@@ -919,7 +927,7 @@ void Dev_Present(X86 *c) {
                     "per frame: compared open %.0f KB closed %.0f KB, open cache hits %.0f, sync %.2f ms, "
                     "prot_frame %.2f ms, faults %.1f (%.0f%% next page, %.0f%% also last frame, %.0f%% big buffer), "
                     "changed %.0f KB, index buffers %.0f KB; recloses %.1f, opened ahead %.1f, kept open %.1f, "
-                    "verify differences %llu, prewritten %.1f\n",
+                    "verify differences %llu, prewritten %.1f, unread pages skipped %.0f\n",
                     (unsigned long long)g_sync_stats.calls, (unsigned long long)g_sync_stats.pages_stamped,
                     (unsigned long long)g_sync_stats.pages_equal, (unsigned long long)g_sync_stats.pages_copied,
                     g_sync_stats.pages_stamped * 4096.0 / 1048576.0, (unsigned long long)g_sync_stats.locks_noover,
@@ -940,7 +948,8 @@ void Dev_Present(X86 *c) {
                     (double)g_sync_stats.ahead_opened / std::max<uint64_t>(1, g_sync_stats.frames),
                     (double)g_sync_stats.sticky_kept / std::max<uint64_t>(1, g_sync_stats.frames),
                     (unsigned long long)g_sync_stats.verify_bad,
-                    (double)g_sync_stats.prewritten / std::max<uint64_t>(1, g_sync_stats.frames));
+                    (double)g_sync_stats.prewritten / std::max<uint64_t>(1, g_sync_stats.frames),
+                    (double)g_sync_stats.unread / std::max<uint64_t>(1, g_sync_stats.frames));
             g_sync_stats = {};
             t0 = now;
         }
@@ -2021,17 +2030,27 @@ static inline bool copy_changed(uint8_t *dst, const uint8_t *src, uint32_t n, ui
     *last = l;
     return l > 0;
 }
-static void gpu_sync_buffer_range_(ComObj *b, uint64_t lo, uint64_t hi);
-static void gpu_sync_buffer_range(ComObj *b, uint64_t lo, uint64_t hi) {
+// The 4 KB pages of a buffer a draw reads within its range: bit k for page
+// first + k (draw_page_mask). A range without one reads every page.
+struct PageMask {
+    uint32_t first = 0, n = 0;
+    const uint64_t *bits = nullptr;
+    bool has(uint32_t page) const {
+        const uint32_t k = page - first;
+        return k < n && (bits[k >> 6] >> (k & 63) & 1);
+    }
+};
+static void gpu_sync_buffer_range_(ComObj *b, uint64_t lo, uint64_t hi, const PageMask *mask);
+static void gpu_sync_buffer_range(ComObj *b, uint64_t lo, uint64_t hi, const PageMask *mask = nullptr) {
     if (__builtin_expect(sync_stats_on(), 0)) {
         const uint64_t t = os_monotonic_ns();
-        gpu_sync_buffer_range_(b, lo, hi);
+        gpu_sync_buffer_range_(b, lo, hi, mask);
         g_sync_stats.sync_ns += os_monotonic_ns() - t;
         return;
     }
-    gpu_sync_buffer_range_(b, lo, hi);
+    gpu_sync_buffer_range_(b, lo, hi, mask);
 }
-static void gpu_sync_buffer_range_(ComObj *b, uint64_t lo, uint64_t hi) {
+static void gpu_sync_buffer_range_(ComObj *b, uint64_t lo, uint64_t hi, const PageMask *mask) {
     if (!b)
         return;
     GpuMirror &m = mirror_of(b);
@@ -2074,6 +2093,10 @@ static void gpu_sync_buffer_range_(ComObj *b, uint64_t lo, uint64_t hi) {
     const bool runs = runs_on && m.defined && m.dirty_hi <= m.dirty_lo;
     uint32_t run_lo = 0, run_hi = 0;
     for (uint32_t p = (uint32_t)lo & ~(page - 1); p < hi; p += page) {
+        if (mask && !mask->has(p / page)) {
+            g_sync_stats.unread++;
+            continue; // no vertex the draw reads is on it: its next reader syncs it
+        }
         uint32_t n = std::min(page, total - p);
         uint32_t &stamp = m.verified[p / page];
         uint32_t s0 = p; // the bytes this draw syncs: the page, or less (below)
@@ -2194,13 +2217,25 @@ static void gpu_sync_buffer_range_(ComObj *b, uint64_t lo, uint64_t hi) {
     // RECOMP_D3D9_SYNC_VERIFY=1: the host copy (what the GPU's holds) must now
     // equal the guest's over every byte the draw reads.
     static const bool sync_verify = recomp_env("D3D9_SYNC_VERIFY") != nullptr;
-    if (sync_verify && memcmp(guest + lo, host + lo, (size_t)(hi - lo)) != 0) {
+    auto differs = [&](uint32_t *at) {
+        for (uint32_t p = (uint32_t)lo & ~(page - 1); p < hi; p += page) {
+            if (mask && !mask->has(p / page))
+                continue;
+            const uint32_t a = std::max(p, (uint32_t)lo), e = (uint32_t)std::min<uint64_t>(p + page, hi);
+            if (memcmp(guest + a, host + a, e - a) != 0) {
+                *at = a;
+                while (*at < e && guest[*at] == host[*at])
+                    ++*at;
+                return true;
+            }
+        }
+        return false;
+    };
+    uint32_t at = 0;
+    if (sync_verify && differs(&at)) {
         g_sync_stats.verify_bad++;
         static int told = 0;
         if (told++ < 20) {
-            uint32_t at = (uint32_t)lo;
-            while (at < hi && guest[at] == host[at])
-                ++at;
             fprintf(stderr, "d3d9: sync verify: buffer %u (%s) [%llu, %llu) differs from byte %u (guest %08x)\n",
                     b->id, b->kind == K_D3D9IB ? "index" : "vertex", (unsigned long long)lo,
                     (unsigned long long)hi, at, b->pixels + at);
@@ -2256,6 +2291,55 @@ static bool draw_index_span(uint32_t *mn, uint32_t *mx) {
         return false;
     *mn = g_draw_imin;
     *mx = g_draw_imax;
+    return true;
+}
+// The pages of a lazy vertex buffer stream (offset, stride) the draw's
+// indices reach within [lo, hi), its index span: Heroes V batches meshes
+// from all over its 26 MB pool into one draw, and when the pool runs short
+// (the camera tilted toward the horizon) it rewrites most of it every frame,
+// leaving hundreds of pages writable; each draw compared every one of them
+// its span crossed after every Lock, up to 5 GB a frame, where the pages its
+// vertices are on were a few dozen (90 MB a frame). A span of
+// 16 pages or fewer is synced whole. RECOMP_D3D9_DRAW_PAGES=0 (A/B) always
+// syncs the whole span.
+static bool draw_page_mask(uint64_t lo, uint64_t hi, uint32_t offset, uint32_t stride, PageMask *out) {
+    static const bool on = [] {
+        const char *v = recomp_env("D3D9_DRAW_PAGES");
+        return !(v && v[0] == '0');
+    }();
+    const uint32_t page = 0x1000u;
+    if (!on || !g_draw_ib || !g_draw_icount || !stride || stride > page || hi <= lo || hi - lo <= 16ull * page)
+        return false;
+    ComObj *ib = g_draw_ib;
+    const uint64_t a = (uint64_t)g_draw_istart * g_draw_isize;
+    if (a + (uint64_t)g_draw_icount * g_draw_isize > ib->blob.size())
+        return false;
+    const uint32_t first = (uint32_t)(lo / page), n = (uint32_t)((hi - 1) / page) - first + 1;
+    static std::vector<uint64_t> bits;
+    bits.assign((n + 63) / 64, 0);
+    const uint8_t *src = ib->pixels ? gm_ptr(ib->pixels) : ib->blob.data();
+    const int64_t base = (int64_t)offset + (int64_t)g_draw_vbase * stride;
+    auto mark = [&](uint32_t ix) {
+        const int64_t v = base + (int64_t)ix * stride;
+        if (v < (int64_t)lo || v >= (int64_t)hi)
+            return;
+        const uint32_t k0 = (uint32_t)((uint64_t)v / page) - first;
+        const uint32_t k1 = (uint32_t)(std::min<uint64_t>((uint64_t)v + stride, hi) - 1) / page - first;
+        bits[k0 >> 6] |= 1ull << (k0 & 63);
+        bits[k1 >> 6] |= 1ull << (k1 & 63);
+    };
+    if (g_draw_isize == 4) {
+        const uint32_t *ix = (const uint32_t *)(src + a);
+        for (uint32_t i = 0; i < g_draw_icount; ++i)
+            mark(ix[i]);
+    } else {
+        const uint16_t *ix = (const uint16_t *)(src + a);
+        for (uint32_t i = 0; i < g_draw_icount; ++i)
+            mark(ix[i]);
+    }
+    out->first = first;
+    out->n = n;
+    out->bits = bits.data();
     return true;
 }
 static uint32_t prim_vertex_count(uint32_t prim, uint32_t count) {
@@ -3151,8 +3235,11 @@ extern "C" void d3d9_vfetch_size(uint32_t k, uint32_t bytes) {
 extern "C" void d3d9_vfetch_write(uint32_t k, uint32_t offset, const void *bytes, uint32_t size) {
     if (k >= 5 || !bytes || !size || offset > g_vfetch.size[k] || size > g_vfetch.size[k] - offset)
         return;
-    host_d9_buffer_upload(HOST_D9_VFETCH_BUFFER(k), g_vfetch.size[k] | HOST_D9_UPLOAD_INPLACE, offset,
-                          (const uint8_t *)bytes, size);
+    const bool fresh = k == 0 && g_vfetch.renew;
+    host_d9_buffer_upload(HOST_D9_VFETCH_BUFFER(k), g_vfetch.size[k] | (fresh ? 0u : HOST_D9_UPLOAD_INPLACE),
+                          offset, (const uint8_t *)bytes, size);
+    if (fresh)
+        g_vfetch.renew = false;
     g_vfetch.written[k] = true;
 }
 extern "C" uint64_t d3d9_vfetch_frames(void) {
@@ -3260,14 +3347,20 @@ static void gpu_draw(ComObj *dev, HostD9Draw &d) {
             int64_t first = (int64_t)g_draw_vbase + g_draw_vfirst;
             uint64_t count = g_draw_vcount;
             uint32_t imin, imax;
+            bool spanned = false;
             if (mirror_of(vb).lazy && draw_index_span(&imin, &imax)) {
                 first = (int64_t)g_draw_vbase + imin;
                 count = (uint64_t)imax - imin + 1;
+                spanned = true;
             }
             uint64_t lo = (uint64_t)std::max<int64_t>(0, (int64_t)pl.stream[i].offset +
                                                             first * pl.stream[i].stride);
             uint64_t hi = lo + count * pl.stream[i].stride;
-            gpu_sync_buffer_range(vb, lo, hi);
+            PageMask mask;
+            gpu_sync_buffer_range(vb, lo, hi,
+                                  spanned && draw_page_mask(lo, hi, pl.stream[i].offset, pl.stream[i].stride, &mask)
+                                      ? &mask
+                                      : nullptr);
         } else {
             gpu_sync_buffer(vb);
         }
@@ -3725,8 +3818,11 @@ static void buffer_lock(X86 *c) {
     {
         // D3DLOCK_NOOVERWRITE 0x1000, D3DLOCK_DISCARD 0x2000
         uint32_t flags = arg(c, 4);
-        if (!(flags & 0x1000u) || (flags & 0x2000u))
+        if (!(flags & 0x1000u) || (flags & 0x2000u)) {
             mirror_of(o).noover_only = false;
+            if (o->id == g_vfetch.vb)
+                g_vfetch.renew = true;
+        }
         (o->kind == K_D3D9IB ? g_frame_stats.ib_locks : g_frame_stats.vb_locks)++;
         (o->kind == K_D3D9IB ? g_frame_stats.ib_lock_bytes : g_frame_stats.vb_lock_bytes) +=
             (size ? std::min(size, total - std::min(offset, total)) : total);

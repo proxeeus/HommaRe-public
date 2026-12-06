@@ -186,6 +186,10 @@ void fn_00557470(X86 *c);
 
 /* native/scene.c: a vertex pool's range (the base game's 0060d810). */
 #define HOMM5_POOL_ALLOC_ORIG fn_00507840
+/* native/scene.c: a vertex pool's creation and the pool's size classes
+ * (vertex counts, ascending). */
+#define HOMM5_POOL_CREATE_ORIG fn_00504d30
+#define HOMM5_POOL_CLASSES 0x010f8c10u
 
 /* The end of a frame's 3D world (native/render_split.c): CGameView::Draw
  * (the NGScene::CGameView vtable's slot 0x50) and where the world pass gets

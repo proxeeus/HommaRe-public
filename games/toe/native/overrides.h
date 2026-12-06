@@ -215,3 +215,10 @@ void homm5_card_window_combat(X86 *c);
 #define FN_007082c0 homm5_card_window_combat
 void homm5_card_window_atb(X86 *c);
 #define FN_00708200 homm5_card_window_atb
+
+/* The game's AI logs (native/ai_log.c, RECOMP_HOMM5_AI_LOG): 00ba9e00 names
+ * the adventure logs at a map's load, 00d7e990 is one combat AI move. */
+void homm5_ai_log_open(X86 *c);
+#define FN_00ba9e00 homm5_ai_log_open
+void homm5_ai_think(X86 *c);
+#define FN_00d7e990 homm5_ai_think

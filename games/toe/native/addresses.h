@@ -636,3 +636,12 @@ void fn_0050ba90(X86 *c);
 #define SW_HERO_SKILLS 0x90
 #define SW_SKILL_COUNT 221
 
+
+/* The game's own AI logs (native/ai_log.c): bytes no shipped code sets. */
+#define HOMM5_AI_LOG_ADVENTURE 0x01207d4d    /* ../ai_#N.log; 00ba9db0, 00ba9e00, 00ba9ea0 */
+#define HOMM5_AI_LOG_DESTINATIONS 0x012176ad /* aai_destinations.log; 00d95670 */
+#define HOMM5_AI_LOG_COMBAT 0x0121691d       /* combat_ai_spell_log.log; 00d7e990 and others */
+#define HOMM5_AI_LOG_SCORES 0x0121691e       /* with COMBAT: armies, scores; 00d7e3d0, 00d7ebc0 */
+#define HOMM5_AI_LOG_ACTIONS 0x0121691f      /* combat_actions_log.log; 00d7d610 */
+#define HOMM5_AI_LOG_OPEN_ORIG fn_00ba9e00   /* names the adventure logs; 0062f0b0 at a map's load */
+#define HOMM5_AI_THINK_ORIG fn_00d7e990      /* one combat AI move */

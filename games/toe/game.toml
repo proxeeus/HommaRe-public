@@ -99,6 +99,15 @@ instruction_patches = [
   # min(0.16, t)) set only retreat, so the AI fled where it meant to pay, and
   # no path ever set surrender. Set both bytes.
   { at = 0x00bb722e, text = "MOV word ptr [EAX],0x101" },
+  # The searcher's level (00d7e3d0) comes from the battle kind: against the
+  # human it follows the difficulty (00ca7da0: Easy/Normal 0, Hard 4,
+  # Heroic 5); quick combat gets 3; a battle with no human in it (an AI hero
+  # against neutrals or another AI) got 1 on every difficulty, so on Hard and
+  # Heroic those fights used the Normal data block and 3rd-circle spells.
+  # Send that case to the difficulty lookup too. Levels 0 and 1 play alike:
+  # the code tests only for 2 (short spell list) and above 3 (Heroic block),
+  # and retreat follows the difficulty, not the level.
+  { at = 0x00d7e54f, text = "JMP 0x00d7e580" },
 ]
 
 # RAD Game Tools' Granny 2 (bin/granny2.dll, VC6, 2004): models and skeletal

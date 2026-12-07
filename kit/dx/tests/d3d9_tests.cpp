@@ -518,7 +518,7 @@ static void test_draw_limits(uint32_t dev) {
     const uint32_t invalid = 0x8876086cu;
     CHECK(call_method(dev, 7, {sc(0x800)}) == 0); // GetDeviceCaps
     const uint32_t max_prims = rd32(sc(0x800) + 180), max_index = rd32(sc(0x800) + 184);
-    CHECK(max_prims == 1048575 && max_index == 1048575);
+    CHECK(max_prims == 1048575 && max_index == 16777215); // MaxVertexIndex 0xffffff since c39a057
     memset(gm_ptr(sc(0x1000)), 0, 0x1000); // degenerate vertices and indices
     const uint64_t before = peak_memory_bytes();
     for (uint32_t prim = 1; prim <= 6; ++prim) {

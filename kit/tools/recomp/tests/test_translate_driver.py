@@ -1749,3 +1749,76 @@ def test_cfg_flag_liveness_drops_flags_both_branches_overwrite(monkeypatch, mode
     # Both returns still leave every flag the XOR defines for the caller.
     tail = text[text.index("00601007 XOR"):]
     assert "eflags_zf" in tail and "eflags_pf" in tail
+
+
+def test_xmm_flag_cache_writes_back_only_what_changed(monkeypatch):
+    """xmm_flag_cache keeps XMM lanes and the arithmetic flags in locals. A
+    call writes back only the lanes and flags written since the last one,
+    over every path into it: the third call below sees XMM2's lane 3 only
+    by falling through, and nothing from before the second call."""
+    monkeypatch.setattr(T, "REG_CACHE", True)
+    monkeypatch.setattr(T, "XMM_FLAG_CACHE", True)
+    out = ["static void body_00400000(X86 *c, uint32_t entry_) {",
+           "    switch (entry_) { default: break; }",
+           "    xmm_set_f32(c, 1, xmm_f32(c, 1) * xmm_f32(c, 0));",
+           "    c->eflags_zf = (c->r[0] == 0);",
+           "    CALL_FN(00401000);",
+           "    CALL_FN(00401000);",
+           "    if (c->eflags_zf) { goto L_00400010; }",
+           "    c->xmm[2][3] = c->r[1];",
+           "L_00400010: ;",
+           "    CALL_FN(00401000);",
+           "    recomp_comis(c, xmm_f32(c, 2), 0.0);",
+           "    return;"]
+    lines, xmm_flags = T.cache_registers(out, 2)
+    assert xmm_flags
+    text = "\n".join(lines)
+    assert "uint32_t x1_[4] = {c->xmm[1][0]" in text
+    assert "uint32_t fcf_ = c->eflags_cf, fzf_ = c->eflags_zf" in text
+    assert "    XMM_SET_F32_L(x1_, lane_f32(x1_[0]) * lane_f32(x0_[0]));" in lines
+    assert "    if (fzf_) { goto L_00400010; }" in lines
+    calls = [line for line in lines if "CALL_FN" in line]
+    # The first call: XMM1's lane 0 and ZF changed; XMM0 was only read.
+    assert "c->xmm[1][0] = x1_[0];" in calls[0] and "c->eflags_zf = fzf_;" in calls[0]
+    assert "xmm[0]" not in calls[0] and "eflags_cf" not in calls[0]
+    # The second: nothing changed since the first.
+    assert "xmm" not in calls[1] and "eflags" not in calls[1]
+    # The third: lane 3 of XMM2, from the path that falls through.
+    assert "c->xmm[2][3] = x2_[3];" in calls[2] and "xmm[1]" not in calls[2]
+    # COMISS writes all six flags in locals, and the return writes them back.
+    assert ("    RECOMP_COMIS_L(fcf_, fzf_, fsf_, fof_, fpf_, faf_, lane_f32(x2_[0]), 0.0);"
+            in lines)
+    assert lines[-1] == ("    c->eflags_cf = fcf_; c->eflags_zf = fzf_; c->eflags_sf = fsf_; "
+                         "c->eflags_of = fof_; c->eflags_pf = fpf_; c->eflags_af = faf_; return;")
+
+
+def test_xmm_flag_cache_falls_back_to_the_general_registers(monkeypatch):
+    """A flag helper sharing a line with a goto leaves no place for the flags'
+    write-back, so the function keeps its flags and XMM registers in the
+    context, and still gets its general registers in locals."""
+    monkeypatch.setattr(T, "REG_CACHE", True)
+    monkeypatch.setattr(T, "XMM_FLAG_CACHE", True)
+    out = ["static void body_00400000(X86 *c, uint32_t entry_) {",
+           "    switch (entry_) { default: break; }",
+           "    c->eflags_cf = 1;",
+           "    if (shl32_f(c, c->r[0], 1u)) { goto L_00400010; }",
+           "L_00400010: ;",
+           "    c->r[1] = c->xmm[0][0];"]
+    lines, xmm_flags = T.cache_registers(out, 2)
+    assert not xmm_flags
+    assert "    c->eflags_cf = 1;" in lines
+    assert "    if (shl32_f(c, r0_, 1u)) { goto L_00400010; }" in lines
+    assert "    r1_ = c->xmm[0][0];" in lines
+
+
+def test_flag_cache_reads_a_signed_condition():
+    """JG's condition joins two flag reads with &&, which is not an address
+    taken: the flags stay in locals."""
+    lines = T.cache_state(["static void body_00400000(X86 *c, uint32_t entry_) {",
+                           "    c->eflags_zf = 0;",
+                           "    if ((!c->eflags_zf && c->eflags_sf == c->eflags_of)) { goto L_00400010; }",
+                           "L_00400010: ;",
+                           "    return;"], 1, [T._FlagState()])
+    assert lines is not None
+    assert "    if ((!fzf_ && fsf_ == fof_)) { goto L_00400010; }" in lines
+    assert lines[-1] == "    c->eflags_zf = fzf_; return;"

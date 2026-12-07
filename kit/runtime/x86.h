@@ -690,6 +690,33 @@ static inline void recomp_comis(X86 *c, double a, double b) {
     }
 }
 
+/* The same writes for a body that keeps the XMM registers and flags in C
+ * locals ([translate] xmm_flag_cache): `x` is a register's uint32_t[4], the
+ * flag arguments its fXX_ locals. Macros rather than functions so the locals
+ * never have their address taken and stay in host registers. */
+#define XMM_SET_F32_L(x, v)                                                                        \
+    do {                                                                                           \
+        (x)[0] = f32_lane(v);                                                                      \
+    } while (0)
+#define XMM_SET_F64_L(x, v)                                                                        \
+    do {                                                                                           \
+        uint64_t xmm_bits_ = f64_lanes(v);                                                         \
+        (x)[0] = (uint32_t)xmm_bits_;                                                              \
+        (x)[1] = (uint32_t)(xmm_bits_ >> 32);                                                      \
+    } while (0)
+#define RECOMP_COMIS_L(cf, zf, sf, of, pf, af, a, b)                                               \
+    do {                                                                                           \
+        double comis_a_ = (a), comis_b_ = (b);                                                     \
+        (of) = (af) = (sf) = 0;                                                                    \
+        if (comis_a_ != comis_a_ || comis_b_ != comis_b_) {                                        \
+            (zf) = (pf) = (cf) = 1;                                                                \
+        } else {                                                                                   \
+            (pf) = 0;                                                                              \
+            (zf) = comis_a_ == comis_b_;                                                           \
+            (cf) = comis_a_ < comis_b_;                                                            \
+        }                                                                                          \
+    } while (0)
+
 /* ------------------------------------------------- runtime call-outs
  * Implemented in generated table.c (recomp_call) or by runtime/.
  */

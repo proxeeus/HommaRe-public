@@ -30,7 +30,8 @@ from unicorn.x86_const import (
     UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EBX,
     UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_ESI, UC_X86_REG_EDI,
     UC_X86_REG_EFLAGS, UC_X86_REG_FPCW, UC_X86_REG_FPSW, UC_X86_REG_FPTAG,
-    UC_X86_REG_MXCSR)
+    UC_X86_REG_MXCSR, UC_X86_REG_XMM0, UC_X86_REG_XMM1, UC_X86_REG_XMM2, UC_X86_REG_XMM3,
+    UC_X86_REG_XMM4, UC_X86_REG_XMM5, UC_X86_REG_XMM6, UC_X86_REG_XMM7)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
@@ -57,6 +58,8 @@ CS_SELECTOR = 0x1B          # the flat user-mode code selector Windows hands a p
 UC_REGS = [UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EBX,
            UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_ESI, UC_X86_REG_EDI]
 REG_NAMES = ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"]
+UC_XMM = [UC_X86_REG_XMM0, UC_X86_REG_XMM1, UC_X86_REG_XMM2, UC_X86_REG_XMM3,
+          UC_X86_REG_XMM4, UC_X86_REG_XMM5, UC_X86_REG_XMM6, UC_X86_REG_XMM7]
 
 
 class X86(C.Structure):
@@ -88,10 +91,14 @@ class Case(object):
     `mem` (list of (address, bytes)) and `args` (dwords pushed above the
     return address).  `ignore` lists (address, length) ranges of scratch the
     comparison skips; `check(native, emu)` adds case-specific assertions where
-    exact bytes are the wrong measure (x87 results)."""
+    exact bytes are the wrong measure (x87 results).  `calls` names the other
+    cases this one calls, whose code the emulator loads beside its own;
+    `xmm_exact` says whether the XMM registers must match at the return
+    (not after an approximation the hardware and the translation spell
+    differently)."""
 
     def __init__(self, name, addr, lines, code, setup=None, ignore=(), check=None,
-                 expect_intr=None, entries=()):
+                 expect_intr=None, entries=(), calls=(), xmm_exact=True):
         self.name = name
         self.addr = addr
         self.lines = lines
@@ -101,6 +108,8 @@ class Case(object):
         self.check = check
         self.expect_intr = expect_intr
         self.entries = entries
+        self.calls = calls
+        self.xmm_exact = xmm_exact
 
     def listing(self):
         return "\n".join("%08x  %s" % (self.addr + off, text) for off, text in self.lines) + "\n"
@@ -867,6 +876,66 @@ CASES += [
 ]
 
 
+def sse_call_setup(rng):
+    """Floats for the caller to load; EBX zero half the time (the branch
+    around MULSS) and EDX negative half the time (the jump over the first
+    call). CF and EBX feed the callee's ADC and the caller's."""
+    floats = [rng.uniform(-1e3, 1e3) for _ in range(4)]
+    return {"regs": dict(rand_regs(rng), ESI=SCRATCH + 0x400, EDI=SCRATCH + 0x500,
+                         EBX=rng.choice((0, rng.getrandbits(32))),
+                         EDX=rng.getrandbits(32) | (rng.getrandbits(1) << 31)),
+            "mem": [(SCRATCH + 0x400, struct.pack("<4f", *floats))]}
+
+
+# The XMM registers and flags carried across calls (xmm_flag_cache): the
+# callee reads XMM0, XMM2 and XMM4 and the caller's CF, then hands back a
+# changed XMM0 and XMM3 and its own CF. XMM2 changes on only one side of a
+# branch, and XMM4 is written before a jump that skips the first call, so
+# the second call must still write back what reaches it only over that jump.
+SSE_CALLEE = Case(
+    "SSE callee reading the caller's XMM registers and CF", 0x0D02C800,
+    [(0, "ADC ECX,EDX"),
+     (2, "MOVSS dword ptr [EDI + 0x10],XMM0"),
+     (7, "MOVSS dword ptr [EDI + 0x14],XMM2"),
+     (12, "MOVSS dword ptr [EDI + 0x18],XMM4"),
+     (17, "ADDSS XMM0,XMM0"),
+     (21, "MOVD XMM3,ECX"),
+     (25, "CMP ECX,EDX"),
+     (27, "RET")],
+    "11 d1 f3 0f 11 47 10 f3 0f 11 57 14 f3 0f 11 67 18 f3 0f 58 c0 66 0f 6e d9 39 d1 c3",
+    sse_call_setup)
+CASES += [
+    SSE_CALLEE,
+    Case("SSE registers and flags across calls, a branch and a skipped call", 0x0D02C600,
+         [(0, "MOVSS XMM0,dword ptr [ESI]"),
+          (4, "MOVSS XMM1,dword ptr [ESI + 0x4]"),
+          (9, "ADDSS XMM0,XMM1"),
+          (13, "ADDSS XMM4,XMM1"),
+          (17, "TEST EBX,EBX"),
+          (19, "JZ 0x0d02c61c"),
+          (21, "MULSS XMM2,XMM1"),
+          (25, "UCOMISS XMM2,XMM1"),
+          (28, "TEST EDX,EDX"),
+          (30, "JS 0x0d02c62a"),
+          (32, "CMP EAX,EBX"),
+          (34, "CALL 0x0d02c800"),
+          (39, "ADD ESI,0x4"),
+          (42, "CMP EAX,EDX"),
+          (44, "CALL 0x0d02c800"),
+          (49, "SETC AL"),
+          (52, "MOVSS dword ptr [EDI],XMM0"),
+          (56, "MOVD dword ptr [EDI + 0x4],XMM3"),
+          (61, "ADC EAX,EBX"),
+          (63, "SUBSS XMM2,XMM0"),
+          (67, "MOVSS dword ptr [EDI + 0x8],XMM2"),
+          (72, "RET")],
+         "f3 0f 10 06 f3 0f 10 4e 04 f3 0f 58 c1 f3 0f 58 e1 85 db 74 07 f3 0f 59 d1 "
+         "0f 2e d1 85 d2 78 0a 39 d8 e8 d9 01 00 00 83 c6 04 39 d0 e8 cf 01 00 00 "
+         "0f 92 c0 f3 0f 11 07 66 0f 7e 5f 04 11 d8 f3 0f 5c d0 f3 0f 11 57 08 c3",
+         sse_call_setup, calls=(SSE_CALLEE,)),
+]
+
+
 
 class NoImage(object):
     """Complete synthetic listings need no recovery, but expose their bytes
@@ -909,7 +978,7 @@ def translate_case(case):
     fn.measure(NoImage())
     tr.prepare(fn)
     text = "\n".join(tr.translate(fn, case.entries))
-    assert "FN(" not in text, "synthetic cases must not call anything"
+    assert case.calls or "FN(" not in text, "synthetic cases must call only the cases they name"
     return text
 
 
@@ -936,10 +1005,26 @@ class Native(object):
         C.memset(C.addressof(self.mem.contents) + addr, 0, n)
 
 
-@pytest.fixture(scope="module")
-def built():
-    """Translate every case, compile the ones that translated into one shared
-    library with the harness, and return (Native, {case name: error})."""
+#: The translator's state modes: everything through the context, and the
+#: general registers, XMM registers and flags in C locals (reg_cache and
+#: xmm_flag_cache, which Tribes of the East builds with).
+MODES = {"context": (False, False), "cached": (True, True)}
+
+
+@pytest.fixture(scope="module", params=sorted(MODES))
+def built(request):
+    """Translate every case in one of MODES, compile the ones that translated
+    into one shared library with the harness, and return (Native, {case
+    name: error})."""
+    saved = T.REG_CACHE, T.XMM_FLAG_CACHE
+    T.REG_CACHE, T.XMM_FLAG_CACHE = MODES[request.param]
+    try:
+        return _build()
+    finally:
+        T.REG_CACHE, T.XMM_FLAG_CACHE = saved
+
+
+def _build():
     clang = shutil.which("clang")
     if clang is None:
         pytest.skip("clang is not on PATH")
@@ -948,7 +1033,11 @@ def built():
         # MSVC target takes no -fPIC and exports nothing without dllexport.
         # The instruction semantics are checked on the other runners.
         pytest.skip("the instruction harness builds as a POSIX shared library")
-    errors, parts, ok = {}, ['#include "x86.h"', ""], []
+    # What a game's generated header defines for a direct call; only the
+    # cases that call another case use them.
+    errors, parts, ok = {}, ['#include "x86.h"', "#define FN(a) fn_##a",
+                             "#define CALL_FN(a) FN(a)(c)", ""], []
+    parts += ["void fn_%08x(X86 *c);" % a for case in CASES for a in (case.addr,) + case.entries]
     for case in CASES:
         try:
             parts.append("/* %s */\n%s\n" % (case.name, translate_case(case)))
@@ -1019,6 +1108,10 @@ class Emu(object):
         self.u.reg_write(UC_X86_REG_FPSW, 0)
         self.u.reg_write(UC_X86_REG_FPTAG, FPU_TAG_INIT)
         self.u.reg_write(UC_X86_REG_EFLAGS, EFLAGS_MISC_INIT)
+        for reg in UC_XMM:
+            self.u.reg_write(reg, 0)
+        for callee in case.calls:
+            self.u.mem_write(callee.addr, callee.code)
         self.interrupts = []
 
 
@@ -1055,6 +1148,12 @@ def run_once(case, native, emu, rng):
         u = emu.u.reg_read(UC_REGS[i])
         if c.r[i] != u:
             problems.append("%s: native %08x unicorn %08x" % (name, c.r[i], u))
+    if case.xmm_exact:
+        for n, reg in enumerate(UC_XMM):
+            u = emu.u.reg_read(reg)
+            nx = sum(c.xmm[n][lane] << (32 * lane) for lane in range(4))
+            if nx != u:
+                problems.append("XMM%d: native %032x unicorn %032x" % (n, nx, u))
     nf = native.lib.harness_eflags(C.byref(c)) & EFLAGS_COMPARED
     uf = emu.u.reg_read(UC_X86_REG_EFLAGS) & EFLAGS_COMPARED
     if nf != uf:

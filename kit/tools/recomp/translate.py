@@ -56,6 +56,12 @@ FLAG_LIVENESS = "block"
 # them. Locals are not reloaded after every guest store, which may alias the
 # context as far as the C compiler knows.
 REG_CACHE = False
+# game.toml [translate] xmm_flag_cache: the same for the XMM registers and
+# the arithmetic flags (CF ZF SF OF PF AF), which every SSE instruction and
+# every compare otherwise reads and writes through the context. These are
+# written back only where they changed since the last write-back
+# (cache_state's dataflow).
+XMM_FLAG_CACHE = False
 # game.toml [translate] ret_hint: each CALL stores its continuation in
 # c->ret_expect, each function takes it on entry, and a RET that pops it back
 # returns without recomp_return's continuation lookup (runtime/x86.h).
@@ -100,8 +106,9 @@ def configure_module(cfg, key):
     global RESUMABLE_STACKS, FLAG_LIVENESS
     RESUMABLE_STACKS = cfg["translate"].get("resumable_stacks", False)
     FLAG_LIVENESS = cfg["translate"].get("flag_liveness", "block")
-    global REG_CACHE, RET_HINT
+    global REG_CACHE, RET_HINT, XMM_FLAG_CACHE
     REG_CACHE = bool(cfg["translate"].get("reg_cache", False))
+    XMM_FLAG_CACHE = bool(cfg["translate"].get("xmm_flag_cache", False))
     RET_HINT = bool(cfg["translate"].get("ret_hint", False))
     mods = {m["key"]: m for m in cfg.get("aux_modules", [])}
     if key not in mods:
@@ -158,8 +165,9 @@ def configure(cfg):
     global RESUMABLE_STACKS, FLAG_LIVENESS
     RESUMABLE_STACKS = cfg["translate"].get("resumable_stacks", False)
     FLAG_LIVENESS = cfg["translate"].get("flag_liveness", "block")
-    global REG_CACHE, RET_HINT
+    global REG_CACHE, RET_HINT, XMM_FLAG_CACHE
     REG_CACHE = bool(cfg["translate"].get("reg_cache", False))
+    XMM_FLAG_CACHE = bool(cfg["translate"].get("xmm_flag_cache", False))
     RET_HINT = bool(cfg["translate"].get("ret_hint", False))
     EXTRA_ENTRY_POINTS = frozenset(int(a) for a in cfg["translate"].get("entry_points", ()))
     global DATA_RANGES
@@ -847,74 +855,367 @@ REG_FREE_HELPER_RE = re.compile(r"^(shl|shr|sar|rol|ror|rcl|rcr)(8|16|32)_f$")
 # Helpers that use some registers: those are written back before and read
 # again after, in addition to the ones the line names itself.
 REG_HELPERS = {"imul32": (0, 2), "mul32": (0, 2), "imul8": (0,), "x86_sahf": (0,)}
+# Of the helpers above, the ones that read or write the arithmetic flags
+# through the context, as every shift and rotate REG_FREE_HELPER_RE names
+# does too. Under xmm_flag_cache a line calling one keeps the flags in the
+# context form. recomp_comis is not here: it has a local form,
+# RECOMP_COMIS_L. No helper above touches an XMM register except xmm_f32 and
+# its kin, which have local forms as well; every other helper is assumed to
+# touch everything.
+FLAG_HELPERS = frozenset(("x86_get_eflags", "x86_set_eflags", "x86_sahf", "shld32_f",
+                          "shrd32_f", "imul32", "mul32", "imul8", "imul2_32_f"))
 _REG_REF = re.compile(r"c->r\[(\d)\]")
 _REG_ANY = re.compile(r"c->r\[")
-_REG_WRITE = re.compile(r"c->r\[(\d)\]\s*(?:=(?!=)|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=|\+\+|--)")
+_ASSIGN = r"\s*(?:=(?!=)|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=|\+\+|--)"
+_REG_WRITE = re.compile(r"c->r\[(\d)\]" + _ASSIGN)
 _CTX_CALL = re.compile(r"\b([A-Za-z_][A-Za-z_0-9]*)\s*\(\s*c\s*[,)]")
 _MACRO_CALL = re.compile(r"\b(CALL_FN|CALL_IND|JUMP_FN|FN)\s*\(")
+_LABEL = re.compile(r"^L_([0-9a-f]{8}):")
+_GOTO = re.compile(r"\bgoto L_([0-9a-f]{8})\b")
+_ENDS_IN_RETURN = re.compile(r"\breturn;\s*(/\*.*\*/)?$")
 
 
-def cache_registers(out, prologue):
-    """REG_CACHE: rewrite one function's lines (out[:prologue] is its opening
-    and dispatch) so c->r[N] lives in a local rN_. A line that calls something
-    that may use the registers - a translated function, a runtime service, a
-    helper outside REG_FREE_HELPERS - or returns keeps the context form, with
-    the locals it needs written back before it and read again after it.
+def _known_helper(name):
+    return name in REG_FREE_HELPERS or name in REG_HELPERS or REG_FREE_HELPER_RE.match(name)
+
+
+class _Uncacheable(Exception):
+    """A line names cached state in a form the rewrite does not know."""
+
+
+class _RegState(object):
+    """The eight general registers, c->r[N] as rN_ (reg_cache). Each register
+    is one bit of a mask. Not dirty-tracked: a line that syncs writes back
+    every register the function writes, as reg_cache always has."""
+    ALL = 0xff
+    tracked = False
+
+    def scan(self, line):
+        refs = _REG_REF.findall(line)
+        if len(_REG_ANY.findall(line)) != len(refs):
+            raise _Uncacheable()
+        ref = 0
+        for n in refs:
+            ref |= 1 << int(n)
+        wr = 0
+        for m in _REG_WRITE.finditer(line):
+            wr |= 1 << int(m.group(1))
+        return ref, wr
+
+    def need(self, names, macro, returns):
+        if macro or returns:
+            return self.ALL
+        need = 0
+        for name in names:
+            if name in REG_FREE_HELPERS or REG_FREE_HELPER_RE.match(name):
+                continue
+            if name not in REG_HELPERS:
+                return self.ALL
+            for r in REG_HELPERS[name]:
+                need |= 1 << r
+        return need
+
+    def subst(self, line):
+        return _REG_REF.sub(lambda m: "r%s_" % m.group(1), line)
+
+    def spill(self, mask):
+        return ["c->r[%d] = r%d_;" % (r, r) for r in range(8) if mask >> r & 1]
+
+    def reload(self, mask):
+        return ["r%d_ = c->r[%d];" % (r, r) for r in range(8) if mask >> r & 1]
+
+    def decl(self, used):
+        return ["    uint32_t " + ", ".join("r%d_ = c->r[%d]" % (r, r) for r in range(8)
+                                            if used >> r & 1) + ";"]
+
+
+_XMM_ANY = re.compile(r"c->xmm\b")
+_XMM_LANE = re.compile(r"(&?)c->xmm\[(\d)\]\[([^\]]*)\]")
+_XMM_WRITE = re.compile(r"c->xmm\[(\d)\]\[([^\]]*)\]" + _ASSIGN)
+_XMM_MEMCPY_TO = re.compile(r"\bmemcpy\(\s*&c->xmm\[(\d)\]")
+_XMM_HELPER = re.compile(r"\bxmm_(f32|f64|set_f32|set_f64)\(\s*c\s*,\s*(\d)\s*[,)]")
+_XMM_HELPER_ANY = re.compile(r"\bxmm_(?:f32|f64|set_f32|set_f64)\(")
+_XMM_SUBST = (
+    (re.compile(r"\bxmm_f32\(\s*c\s*,\s*(\d)\s*\)"), r"lane_f32(x\1_[0])"),
+    (re.compile(r"\bxmm_f64\(\s*c\s*,\s*(\d)\s*\)"), r"lanes_f64(x\1_[0], x\1_[1])"),
+    (re.compile(r"\bxmm_set_f32\(\s*c\s*,\s*(\d)\s*,\s*"), r"XMM_SET_F32_L(x\1_, "),
+    (re.compile(r"\bxmm_set_f64\(\s*c\s*,\s*(\d)\s*,\s*"), r"XMM_SET_F64_L(x\1_, "),
+    (re.compile(r"c->xmm\[(\d)\]"), r"x\1_"),
+)
+
+
+def _lane_bits(n, lane):
+    """The mask bits of XMM register n's lane `lane` (the index as written),
+    or of all four lanes where the index is not a constant (None: the lane's
+    address is taken)."""
+    lane = (lane or "").strip()
+    if lane in ("0", "1", "2", "3"):
+        return 1 << (4 * n + int(lane))
+    return 0xf << (4 * n)
+
+
+class _XmmState(object):
+    """The eight XMM registers, c->xmm[N] as a local uint32_t xN_[4]
+    (xmm_flag_cache), tracked by lane: bit 4*N+L of a mask is lane L of
+    register N. A lane named by an index that is not a constant, or whose
+    address is taken (memcpy), stands for all four of its register."""
+    ALL = 0xffffffff
+    tracked = True
+
+    def scan(self, line):
+        ref = wr = 0
+        lanes = list(_XMM_LANE.finditer(line))
+        if len(_XMM_ANY.findall(line)) != len(lanes):
+            raise _Uncacheable()
+        for m in lanes:
+            ref |= _lane_bits(int(m.group(2)), None if m.group(1) else m.group(3))
+        for m in _XMM_WRITE.finditer(line):
+            wr |= _lane_bits(int(m.group(1)), m.group(2))
+        for m in _XMM_MEMCPY_TO.finditer(line):
+            wr |= 0xf << (4 * int(m.group(1)))
+        helpers = list(_XMM_HELPER.finditer(line))
+        if len(_XMM_HELPER_ANY.findall(line)) != len(helpers):
+            raise _Uncacheable()
+        for m in helpers:
+            n = int(m.group(2))
+            lanes = (0x1 if m.group(1).endswith("32") else 0x3) << (4 * n)
+            ref |= lanes
+            if m.group(1).startswith("set_"):
+                wr |= lanes
+        return ref, wr
+
+    def need(self, names, macro, returns):
+        if macro or returns:
+            return self.ALL
+        for name in names:
+            if not _known_helper(name):
+                return self.ALL
+        return 0
+
+    def subst(self, line):
+        for pattern, repl in _XMM_SUBST:
+            line = pattern.sub(repl, line)
+        return line
+
+    @staticmethod
+    def _moves(mask, whole, lane):
+        out = []
+        for n in range(8):
+            lanes = mask >> (4 * n) & 0xf
+            if lanes == 0xf:
+                out.append(whole % (n, n))
+            else:
+                out.extend(lane % ((n, l) * 2) for l in range(4) if lanes >> l & 1)
+        return out
+
+    def spill(self, mask):
+        return self._moves(mask, "memcpy(c->xmm[%d], x%d_, 16);", "c->xmm[%d][%d] = x%d_[%d];")
+
+    def reload(self, mask):
+        return self._moves(mask, "memcpy(x%d_, c->xmm[%d], 16);", "x%d_[%d] = c->xmm[%d][%d];")
+
+    def decl(self, used):
+        return ["    uint32_t x%d_[4] = {c->xmm[%d][0], c->xmm[%d][1], c->xmm[%d][2], c->xmm[%d][3]};"
+                % ((n,) * 5) for n in range(8) if used >> (4 * n) & 0xf]
+
+
+FLAG_NAMES = ("cf", "zf", "sf", "of", "pf", "af")
+_FLAG_BIT = {name: 1 << i for i, name in enumerate(FLAG_NAMES)}
+_FLAG_REF = re.compile(r"c->eflags_(cf|zf|sf|of|pf|af)\b")
+_FLAG_WRITE = re.compile(r"c->eflags_(cf|zf|sf|of|pf|af)\b" + _ASSIGN)
+# An address taken, not a logical or binary AND (`!c->eflags_zf && c->eflags_sf`).
+_FLAG_ADDR = re.compile(r"(?:^|[(,={?:!])\s*&\s*c->eflags_")
+_COMIS = re.compile(r"\brecomp_comis\(\s*c\s*,\s*")
+_COMIS_ANY = re.compile(r"\brecomp_comis\(")
+
+
+class _FlagState(object):
+    """CF ZF SF OF PF AF, c->eflags_X as a local fX_ (xmm_flag_cache). DF
+    stays in the context: the string helpers read it there."""
+    ALL = (1 << len(FLAG_NAMES)) - 1
+    tracked = True
+
+    def scan(self, line):
+        if _FLAG_ADDR.search(line) or len(_COMIS_ANY.findall(line)) != len(_COMIS.findall(line)):
+            raise _Uncacheable()
+        ref = wr = 0
+        for name in _FLAG_REF.findall(line):
+            ref |= _FLAG_BIT[name]
+        for m in _FLAG_WRITE.finditer(line):
+            wr |= _FLAG_BIT[m.group(1)]
+        if _COMIS.search(line):          # writes all six
+            ref |= self.ALL
+            wr |= self.ALL
+        return ref, wr
+
+    def need(self, names, macro, returns):
+        if macro or returns:
+            return self.ALL
+        for name in names:
+            if name == "recomp_comis":
+                continue
+            if name in FLAG_HELPERS or REG_FREE_HELPER_RE.match(name) or not _known_helper(name):
+                return self.ALL
+        return 0
+
+    def subst(self, line):
+        line = _COMIS.sub("RECOMP_COMIS_L(fcf_, fzf_, fsf_, fof_, fpf_, faf_, ", line)
+        return _FLAG_REF.sub(lambda m: "f%s_" % m.group(1), line)
+
+    def spill(self, mask):
+        return ["c->eflags_%s = f%s_;" % (f, f) for f in FLAG_NAMES if mask & _FLAG_BIT[f]]
+
+    def reload(self, mask):
+        return ["f%s_ = c->eflags_%s;" % (f, f) for f in FLAG_NAMES if mask & _FLAG_BIT[f]]
+
+    def decl(self, used):
+        return ["    uint32_t " + ", ".join("f%s_ = c->eflags_%s" % (f, f) for f in FLAG_NAMES
+                                            if used & _FLAG_BIT[f]) + ";"]
+
+
+def cache_state(out, prologue, classes):
+    """Rewrite one function's lines (out[:prologue] is its opening and
+    dispatch) so the state each of `classes` describes lives in C locals: the
+    general registers (reg_cache), the XMM lanes and the arithmetic flags
+    (xmm_flag_cache). A line that calls something that may use that state - a
+    translated function, a runtime service, a helper the class does not know
+    - or returns keeps the context form for it, with the locals it needs
+    written back before it and read again after it.
+
+    A tracked class writes back only what is dirty: written since the
+    function began or since the last line that synced it, over every path
+    the body's gotos and labels allow (a dataflow to a fixed point). The
+    general registers are not tracked and write back everything the function
+    writes, as reg_cache always has.
+
     Returns None, leaving the function as it was, where that rewrite cannot be
     placed safely: setjmp and SEH frames (a longjmp would find stale locals),
-    a call sharing a line with a goto (the reload would be skipped), a line
-    starting with else or a closing brace, or a register named other than by
-    number."""
+    a synced line sharing a line with a goto (the reload would be skipped), a
+    line starting with else or a closing brace, or state named in a form the
+    class does not know."""
     body = out[prologue:]
     text = "\n".join(body)
     if ("setjmp" in text or "seh_" in text or "seh_mark_" in "\n".join(out[:prologue])):
         return None
-    used = set()
-    written = set()
-    for line in body:
-        if len(_REG_ANY.findall(line)) != len(_REG_REF.findall(line)):
-            return None
-        used.update(int(n) for n in _REG_REF.findall(line))
-        written.update(int(m.group(1)) for m in _REG_WRITE.finditer(line))
-    if not used:
+    K = range(len(classes))
+    try:
+        scans = [[cls.scan(line) for cls in classes] for line in body]
+    except _Uncacheable:
         return None
-    ALL = set(range(8))
-    rewritten = []
-    for line in body:
-        need = set()
-        for name in _CTX_CALL.findall(line):
-            if name in REG_FREE_HELPERS or REG_FREE_HELPER_RE.match(name):
-                continue
-            if name in REG_HELPERS:
-                need.update(REG_HELPERS[name])
-            else:
-                need = ALL
-                break
-        if _MACRO_CALL.search(line):
-            need = ALL
-        stripped = line.strip()
+    used = [0] * len(classes)
+    written = [0] * len(classes)
+    for row in scans:
+        for k in K:
+            used[k] |= row[k][0]
+            written[k] |= row[k][1]
+    if not any(used):
+        return None
+    # What each line must have in the context: the state it names itself and
+    # the state what it calls may use. Zero for a line that keeps locals.
+    syncs = []
+    for line, row in zip(body, scans):
+        names = _CTX_CALL.findall(line)
+        macro = _MACRO_CALL.search(line) is not None
         returns = re.search(r"\breturn\b", line) is not None
-        if not need and not returns:
-            rewritten.append(_REG_REF.sub(lambda m: "r%s_" % m.group(1), line))
+        sync = []
+        for k, cls in enumerate(classes):
+            need = cls.need(names, macro, returns) if used[k] else 0
+            sync.append((need | row[k][0]) if need else 0)
+        if any(sync):
+            stripped = line.strip()
+            if ("goto " in line or stripped.startswith(("else", "}", "case ", "default"))):
+                return None   # the write-back would land where control does not pass
+            if stripped.endswith("{"):
+                return None   # the reload would land inside the block the line opens
+        syncs.append(sync)
+    # Dirty state before each line, for the tracked classes, packed into one
+    # int per line at these offsets.
+    shift, off = [], 0
+    for cls in classes:
+        shift.append(off if cls.tracked else None)
+        off += cls.ALL.bit_length() if cls.tracked else 0
+    dirty_before = [0] * len(body)
+    if off:
+        transfer = []      # (bits kept, bits added) per line
+        for row, sync in zip(scans, syncs):
+            keep, add = -1, 0
+            for k in K:
+                if shift[k] is None:
+                    continue
+                if sync[k]:
+                    keep &= ~(sync[k] << shift[k])
+                else:
+                    add |= row[k][1] << shift[k]
+            transfer.append((keep, add))
+        labels = []
+        for line in body:
+            m = _LABEL.match(line)
+            labels.append(m.group(1) if m else None)
+        gotos = [_GOTO.findall(line) if "goto" in line else () for line in body]
+        label_in = {}
+        changed = True
+        while changed:
+            changed = False
+            d = 0
+            for i in range(len(body)):
+                if labels[i] is not None:
+                    d |= label_in.get(labels[i], 0)
+                dirty_before[i] = d
+                keep, add = transfer[i]
+                d = (d & keep) | add
+                for t in gotos[i]:
+                    old = label_in.get(t, 0)
+                    if d | old != old:
+                        label_in[t] = d | old
+                        changed = True
+    rewritten = []
+    for i, line in enumerate(body):
+        sync = syncs[i]
+        for k, cls in enumerate(classes):
+            if not sync[k]:
+                line = cls.subst(line)
+        if not any(sync):
+            rewritten.append(line)
             continue
-        if returns:
-            need = ALL
-        if ("goto " in line or stripped.startswith(("else", "}", "case ", "default"))):
-            return None   # the write-back would land where control does not pass
-        refs = {int(n) for n in _REG_REF.findall(line)}
-        spill = sorted((need | refs) & written)
-        reload = sorted((need | refs) & used)
-        if stripped.endswith("{"):
-            return None   # the reload would land inside the block the line opens
+        spill, reload = [], []
+        for k, cls in enumerate(classes):
+            if not sync[k]:
+                continue
+            dirty = (written[k] if shift[k] is None
+                     else dirty_before[i] >> shift[k] & cls.ALL)
+            spill += cls.spill(sync[k] & written[k] & dirty)
+            reload += cls.reload(sync[k] & used[k])
+        stripped = line.strip()
         indent = line[:len(line) - len(line.lstrip())]
         # The write-back shares the line, so the instruction's address comment
         # stays where the entry check looks for it.
-        pre = " ".join("c->r[%d] = r%d_;" % (r, r) for r in spill)
+        pre = " ".join(spill)
         rewritten.append(indent + pre + " " + stripped if pre else line)
-        if reload and not re.search(r"\breturn;\s*(/\*.*\*/)?$", stripped):
-            rewritten.append(indent + " ".join("r%d_ = c->r[%d];" % (r, r) for r in reload))
-    decl = "    uint32_t " + ", ".join("r%d_ = c->r[%d]" % (r, r) for r in sorted(used)) + ";"
-    return [out[0], decl] + out[1:prologue] + rewritten
+        if reload and not _ENDS_IN_RETURN.search(stripped):
+            rewritten.append(indent + " ".join(reload))
+    decls = []
+    for k, cls in enumerate(classes):
+        if used[k]:
+            decls += cls.decl(used[k])
+    return [out[0]] + decls + out[1:prologue] + rewritten
+
+
+def cache_registers(out, prologue):
+    """REG_CACHE and XMM_FLAG_CACHE: the general registers, and the XMM
+    registers and flags, in C locals inside one function's body (see
+    cache_state). A function whose XMM or flag uses cannot be rewritten still
+    gets its general registers cached. Returns (lines, whether the XMM and
+    flags were cached), or None where nothing could be."""
+    if XMM_FLAG_CACHE:
+        classes = ([_RegState()] if REG_CACHE else []) + [_XmmState(), _FlagState()]
+        cached = cache_state(out, prologue, classes)
+        if cached is not None:
+            return cached, True
+    if REG_CACHE:
+        cached = cache_state(out, prologue, [_RegState()])
+        if cached is not None:
+            return cached, False
+    return None
 
 
 def flag_effect(insn):
@@ -3010,11 +3311,13 @@ class Translator(object):
                     for line in out[prologue:]])
             prologue += 1
             self.stats["_ret_hint"] += 1
-        if REG_CACHE:
+        if REG_CACHE or XMM_FLAG_CACHE:
             cached = cache_registers(out, prologue)
             if cached is not None:
-                out = cached
+                out, xmm_flags = cached
                 self.stats["_reg_cache"] += 1
+                if XMM_FLAG_CACHE:
+                    self.stats["_xmm_flag_cache" if xmm_flags else "_xmm_flag_cache_skipped"] += 1
             else:
                 self.stats["_reg_cache_skipped"] += 1
         out.append("}")
@@ -6123,11 +6426,14 @@ def main():
         lines = [l for l in body[1:] if l.strip()]
         # Host-only ownership bookkeeping does not execute a guest instruction
         # or modify its CPU. The first guest operation must still reach ADDR.
-        # REG_CACHE: loading the register locals does not touch the guest;
-        # RET_HINT: nor does taking the caller's continuation. They come in
-        # whichever order the passes put them.
+        # REG_CACHE and XMM_FLAG_CACHE: loading the register, XMM and flag
+        # locals does not touch the guest; RET_HINT: nor does taking the
+        # caller's continuation. They come in whichever order the passes put
+        # them.
         while lines and (lines[0].strip() == "uint64_t seh_mark_ = recomp_seh_frame_mark(c);"
                          or (lines[0].strip().startswith("uint32_t r") and "= c->r[" in lines[0])
+                         or (lines[0].strip().startswith("uint32_t x") and "= {c->xmm[" in lines[0])
+                         or (lines[0].strip().startswith("uint32_t f") and "= c->eflags_" in lines[0])
                          or lines[0].strip() == "const uint32_t ret_exp_ = c->ret_expect;"):
             lines = lines[1:]
         if not lines:

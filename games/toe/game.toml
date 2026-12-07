@@ -65,6 +65,11 @@ store_hooks = false
 # in C locals inside each translated body.
 flag_liveness = "cfg"
 reg_cache = true
+# The XMM registers and the arithmetic flags in C locals as well, written back
+# to the context only where they changed since the last call, return or helper
+# that may read them: the particles (005a2510) and the rest of the SSE code
+# otherwise go through memory on every instruction.
+xmm_flag_cache = true
 # As in the base game (game.toml there): lazy buffers by page protection, guest
 # memory at a fixed address (macOS), and the CALL continuation hint for RET.
 write_track = "protect"

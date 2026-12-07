@@ -123,6 +123,15 @@ void d3d9_vfetch_check(void (*visit)(const uint32_t *words, uint32_t count, uint
  * the draws that read it a compare, and any store elsewhere still faults. */
 void d3d9_prewrite(uint32_t buffer, uint32_t offset, uint32_t bytes);
 
+/* Direct3D 9 lazy index buffers: native code just wrote `bytes` bytes of
+ * 32-bit indices at guest address dst, inside the index buffer whose
+ * interface pointer is buffer, under its current Lock, and every index it
+ * wrote lies in [vmin, vmax]. The host's copy takes them now and they count
+ * as synced until the buffer's next Lock, so the draw that reads them
+ * neither compares them again nor scans them for the vertices they reach.
+ * Nothing may write those bytes again before the next Lock. */
+void d3d9_index_filled(uint32_t buffer, uint32_t dst, uint32_t bytes, uint32_t vmin, uint32_t vmax);
+
 /* Offer a DirectDraw display mode, as the host does for its own modes. */
 int ddraw_add_mode(int w, int h, int bpp);
 

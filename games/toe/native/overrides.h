@@ -149,11 +149,6 @@ void homm5_cull_push(X86 *c);
 void homm5_cull_object(X86 *c);
 #define FN_009672e0 homm5_cull_object
 
-/* 00507840: a vertex pool's range (the base game's 0060d810), which opens
- * the range's pages for the write that follows; native/scene.c. */
-void homm5_pool_alloc(X86 *c);
-#define FN_00507840 homm5_pool_alloc
-
 /* 00504d30: a vertex pool's creation, which asks for a bigger scene pool
  * (format 5) than the game's 24 MB; native/scene.c. */
 void homm5_pool_create(X86 *c);

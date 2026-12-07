@@ -46,7 +46,12 @@
  * The ring's end (a Lock with DISCARD and SetIndices) runs the original.
  * Before the flush and lock were native, a draw's first fill always ran the
  * translated original (the MMX loop with its registers in memory): 4.4% of
- * the zoomed-out tilted ToE map's main thread. */
+ * the zoomed-out tilted ToE map's main thread.
+ * Each native copy also tells the d3d9 layer what it wrote and the lowest and
+ * highest index in it (d3d9_index_filled): the layer's copy takes the bytes
+ * at once, and the draw neither compares them nor reads them again for the
+ * vertices they reach. On Rise to Power's forest, a tilted far view of 3
+ * million triangles, that was 36 MB of indices a frame read twice more. */
 typedef struct {
     uint32_t self, src, tris, base, nverts, mode, entry, pos, dst;
     int flush, lock;
@@ -165,7 +170,8 @@ static void ib_fill_calls(X86 *c, IbFill *f) {
 }
 #endif
 
-static void ib_fill_compute(X86 *c, const IbFill *f) {
+/* The copy, and in *vmin, *vmax the lowest and highest index it wrote. */
+static void ib_fill_compute(X86 *c, const IbFill *f, uint32_t *vmin, uint32_t *vmax) {
     const uint32_t E = c->r[4], k = f->tris, cnt = 3u * k;
     /* A failed DrawIndexedPrimitive in the flush sets the "no base" flag. */
     const uint32_t add = rd8(HOMM5_IB_NOBASE) ? 0u : f->base;
@@ -194,19 +200,28 @@ static void ib_fill_compute(X86 *c, const IbFill *f) {
     /* dst[i] = src[i] + add: PUNPCKLWD/HWD with zero and PADDD, 8 at a time. */
     const uint16_t *s = (const uint16_t *)(g_mem + f->src);
     uint8_t *d = g_mem + f->dst;
-    uint32_t i = 0;
-    if (!ib_fill_overlaps(f)) {
+    uint32_t i = 0, mn = 0xffffu, mx = 0;
+    if (!ib_fill_overlaps(f) && cnt >= 8) {
         const uint32x4_t vadd = vdupq_n_u32(add);
+        uint16x8_t vmn = vdupq_n_u16(0xffffu), vmx = vdupq_n_u16(0);
         for (; i + 8 <= cnt; i += 8) {
             const uint16x8_t v = vld1q_u16(s + i);
+            vmn = vminq_u16(vmn, v);
+            vmx = vmaxq_u16(vmx, v);
             vst1q_u8(d + i * 4u, vreinterpretq_u8_u32(vaddw_u16(vadd, vget_low_u16(v))));
             vst1q_u8(d + i * 4u + 16u, vreinterpretq_u8_u32(vaddw_u16(vadd, vget_high_u16(v))));
         }
+        mn = vminvq_u16(vmn);
+        mx = vmaxvq_u16(vmx);
     }
     for (; i < cnt; ++i) {
         const uint32_t x = (uint32_t)s[i] + add;
+        mn = s[i] < mn ? s[i] : mn;
+        mx = s[i] > mx ? s[i] : mx;
         memcpy(d + i * 4u, &x, 4);
     }
+    *vmin = mn + add;
+    *vmax = mx + add;
     recomp_track_range(f->dst, cnt * 4u);
     if (cnt >= 4) {
         /* MM1 the add twice, MM0 zero, MM3/MM4 the last MMX group's pairs. */
@@ -246,12 +261,16 @@ void homm5_ib_fill(X86 *c) {
         return;
     }
     const uint32_t E = c->r[4], ret_exp = c->ret_expect;
+    uint32_t vmin, vmax;
     if (m != NC_CHECK) {
 #ifdef HOMM5_IB_FLUSH
         if (f.flush || f.lock)
             ib_fill_calls(c, &f);
 #endif
-        ib_fill_compute(c, &f);
+        ib_fill_compute(c, &f, &vmin, &vmax);
+        /* The index buffer's host copy takes them now, and the draw that
+         * reads them its vertex range from here, not from the indices. */
+        d3d9_index_filled(rd32(f.entry + 0xcu), f.dst, f.tris * 12u, vmin, vmax);
         if (c->eip != ret_exp)
             recomp_return(c);
         return;
@@ -279,7 +298,7 @@ void homm5_ib_fill(X86 *c) {
     memcpy(g_mem + E - STK_LO, stk0, STK_N);
     memcpy(g_mem + f.self, fld0, FLD_N);
     memcpy(g_mem + f.dst, idx0, nidx);
-    ib_fill_compute(&n, &f);
+    ib_fill_compute(&n, &f, &vmin, &vmax);
     char why[200];
     int bad = nc_state_differs(c, &n, why, sizeof why);
     if (!bad && memcmp(stko, g_mem + E - STK_LO, STK_N) != 0) {
@@ -307,7 +326,15 @@ void homm5_ib_fill(X86 *c) {
  * frame: its pages are opened for the write up front (d3d9_prewrite) instead
  * of faulting one by one - the format 5 writer, the particles, the map's
  * dynamic geometry, about 50 faults a frame on the zoomed-out ToE map. The
- * guest sees only the original. */
+ * guest sees only the original.
+ * Tribes of the East no longer takes it (its addresses.h names no
+ * HOMM5_POOL_ALLOC_ORIG): since its skinned parts are drawn on the GPU, which
+ * writes none of their vertices, most ranges opened this way were never
+ * written, and each cost two protection changes and a compare in every draw
+ * that read it until it was protected again. Measured 2026-12-07 without the
+ * hints: the zoomed-out tilted map 54.6/54.7 -> 55.5/55.9 fps (270 -> 56
+ * protection changes a frame, 45 faults), Rise to Power's forest 27.9 -> 29.0. */
+#ifdef HOMM5_POOL_ALLOC_ORIG
 void homm5_pool_alloc(X86 *c) {
     const uint32_t self = c->r[1];
     HOMM5_POOL_ALLOC_ORIG(c);
@@ -317,6 +344,7 @@ void homm5_pool_alloc(X86 *c) {
     const uint32_t vb = rd32(rd32(self + 0xcu) + 0xcu), stride = rd32(self + 0x18u);
     d3d9_prewrite(vb, rd32(r + 0x1cu) * stride, rd32(r + 0x24u) * stride);
 }
+#endif
 
 #ifdef HOMM5_POOL_CREATE_ORIG
 /* ---- 00504d30: a vertex pool's creation (Tribes of the East) -----------

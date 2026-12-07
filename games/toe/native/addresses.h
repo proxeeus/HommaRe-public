@@ -195,8 +195,6 @@ void fn_0050ba90(X86 *c);
 #define HOMM5_CULL_OBJECT_ORIG fn_009672e0
 #define HOMM5_CULL_SIGNMASK 0x00f4a240u
 
-/* native/scene.c: a vertex pool's range (the base game's 0060d810). */
-#define HOMM5_POOL_ALLOC_ORIG fn_00507840
 /* native/scene.c: a vertex pool's creation and the pool's size classes
  * (vertex counts, ascending). */
 #define HOMM5_POOL_CREATE_ORIG fn_00504d30

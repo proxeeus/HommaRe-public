@@ -329,14 +329,20 @@ void homm5_pool_alloc(X86 *c) {
  * sees more geometry than that holds: 00507840 then evicts - it ages every
  * range by five frames and takes a plain Lock, which waits for the GPU - and
  * once it has started, each frame refills what the last one evicted: five
- * evictions a frame, 3 to 9 frames a second. Asked for 2.6 times as much,
- * the pool holds that view without one, 32 frames a second. The
- * creation itself is the game's; when the bigger buffer cannot be made, the
- * game's own retry (two thirds each time) asks for less, which goes through
- * unchanged. RECOMP_HOMM5_POOL_VERTS=n asks for n vertices instead (0 or
- * 786432: the game's). */
+ * evictions a frame, 3 to 9 frames a second. Asked for 2.6 times as much
+ * (2178309), the pool held that view without one, 32 frames a second.
+ * A denser map at the same limits needs more: a tilted view of Rise to
+ * Power's forests (3 million triangles a frame) still evicted with 2178309,
+ * so every rigid part (type 1 for 00556660, one matrix, lit vertex by vertex
+ * on the CPU through 005856c0) was filled again every other frame, 2900 parts and
+ * 590000 vertices a frame, 14 frames a second. The next class, 3524578
+ * (113 MB), holds it: 32 fills a frame, 28 frames a second; the one after
+ * (5702887) is no faster there. The creation itself is the game's; when the
+ * bigger buffer cannot be made, the game's own retry (two thirds each time)
+ * asks for less, which goes through unchanged. RECOMP_HOMM5_POOL_VERTS=n
+ * asks for n vertices instead (0 or 786432: the game's). */
 #ifndef HOMM5_POOL_VERTS_DEFAULT
-#define HOMM5_POOL_VERTS_DEFAULT 2178309u /* the size class 2.6 times the game's */
+#define HOMM5_POOL_VERTS_DEFAULT 3524578u /* the size class 4.2 times the game's */
 #endif
 void HOMM5_POOL_CREATE_ORIG(X86 *c);
 void homm5_pool_create(X86 *c) {

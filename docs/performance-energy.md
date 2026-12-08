@@ -277,3 +277,20 @@ Interleaved runs (M2 Pro), the build before these two changes against the build 
 | The far tilted view of 2026-12-06 (1995 draws, 906 k triangles) | 44.1 · 43.8 fps | 46.1 · 46.2 fps |
 
 The second row is the view measured on 2026-12-06 at 40 fps; it reappeared because these runs' profile copy listed save 0 first. Before this, the prewrite hints alone (an existing A/B variable, `RECOMP_D3D9_PREWRITE=0`) measured 54.6 · 54.7 → 55.5 · 55.9 fps on the lighter far view (1555 draws) and 27.9 → 29.0 on the save. F8 probe frames on the save: the shadow map identical, the reflection 0.01% of pixels, the main view only where the cursor is.
+
+### Four smaller steps on the dense view (2026-12-08): 30.0 → 31.0 fps
+
+Profile of the installed build on the Rise to Power save at 30 fps (33 ms a frame, game thread busy throughout, render thread mostly idle): animation ~25%, the d3d9 draw path ~20%, reflection and shadow passes ~40% of it overlapping both. Four steps, each checked, gave about +3.5% together:
+- **Index reports where they cover part of a draw** (b76bf5f). The leftover index scans (4.5% of the game thread, 6.8 million indices a frame) were draws whose range the native fill's reports covered only in part: batches crossing the ring's end, or begun after it wraps, where the game's own fill writes some chunks. `draw_index_fills` now uses every report inside the range and scans only the bytes between them: 0.79 million indices a frame, 1479 of ~1570 draws from reports. An exact temporary check (each index's block against the result) passed over 11.7 billion indices. A cache of whole-draw scans until the next Lock was tried first and dropped: Heroes V locks its ring before every draw, so it never hit.
+- **One write of the indices** (b76bf5f). The fill writes the layer's copy of the index buffer beside the guest's (`d3d9_index_host`) instead of the layer copying 32 MB a frame after it; the pages are opened up front, the write being certain.
+- **Granny's SSE quaternion-to-matrix composite natively** (dd82246). `50010900`, the SSE member of the four routines granny2 picks by CPUID, translated into 585 unvectorized ARM instructions (1.6% of the game thread); generated from its listing as one 4-lane operation per SSE instruction, same order, same FPCR: check mode compared 25 million calls, 0 differences. The other translated Granny hot spots (`5003cfc0`, `50016f40`) are mostly call protocol around calls into code that is already native; not ported.
+- **General registers written back by dirty set** (7a5f524), as the XMM lanes and flags already were: a call in `005a2510` stores three registers where it stored seven. No measurable change on its own (31.0 · 30.9 → 31.1 · 30.9 fps); kept, as it does strictly less work.
+
+Interleaved runs (M2 Pro):
+
+| View | f11bf46 (installed) | + index and Granny steps | + registers |
+|---|---|---|---|
+| Rise to Power save (1570 draws, 3 M triangles) | 29.9 · 30.0 fps | 30.7 · 30.7 (31.0 · 30.9) fps | 31.1 · 30.9 fps |
+| The far tilted view of 2026-12-06 (1995 draws, 906 k triangles) | 46.2 · 46.0 fps | – | 46.7 · 46.7 fps |
+
+F8 probe frames on the save: the shadow map identical; the main view and the reflection differ only in the flicker of the fire glows, which a build running at another frame rate catches at another phase (two runs of the same build: 0.22% and 0.01% of pixels; the new build against the installed: 1.11% and 0.96%, all in those glows). Beyond this, the save's frame is the reflection and shadow passes, animation, and the rest of the draw path, none above a few percent alone: more than ~31 fps on a view this dense needs work moved off the game thread.

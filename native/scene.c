@@ -170,8 +170,10 @@ static void ib_fill_calls(X86 *c, IbFill *f) {
 }
 #endif
 
-/* The copy, and in *vmin, *vmax the lowest and highest index it wrote. */
-static void ib_fill_compute(X86 *c, const IbFill *f, uint32_t *vmin, uint32_t *vmax) {
+/* The copy - into the d3d9 layer's copy of the buffer as well where h is
+ * not null (d3d9_index_host) - and in *vmin, *vmax the lowest and highest
+ * index it wrote. */
+static void ib_fill_compute(X86 *c, const IbFill *f, uint8_t *h, uint32_t *vmin, uint32_t *vmax) {
     const uint32_t E = c->r[4], k = f->tris, cnt = 3u * k;
     /* A failed DrawIndexedPrimitive in the flush sets the "no base" flag. */
     const uint32_t add = rd8(HOMM5_IB_NOBASE) ? 0u : f->base;
@@ -208,8 +210,14 @@ static void ib_fill_compute(X86 *c, const IbFill *f, uint32_t *vmin, uint32_t *v
             const uint16x8_t v = vld1q_u16(s + i);
             vmn = vminq_u16(vmn, v);
             vmx = vmaxq_u16(vmx, v);
-            vst1q_u8(d + i * 4u, vreinterpretq_u8_u32(vaddw_u16(vadd, vget_low_u16(v))));
-            vst1q_u8(d + i * 4u + 16u, vreinterpretq_u8_u32(vaddw_u16(vadd, vget_high_u16(v))));
+            const uint8x16_t lo = vreinterpretq_u8_u32(vaddw_u16(vadd, vget_low_u16(v)));
+            const uint8x16_t hi = vreinterpretq_u8_u32(vaddw_u16(vadd, vget_high_u16(v)));
+            vst1q_u8(d + i * 4u, lo);
+            vst1q_u8(d + i * 4u + 16u, hi);
+            if (h) {
+                vst1q_u8(h + i * 4u, lo);
+                vst1q_u8(h + i * 4u + 16u, hi);
+            }
         }
         mn = vminvq_u16(vmn);
         mx = vmaxvq_u16(vmx);
@@ -219,6 +227,8 @@ static void ib_fill_compute(X86 *c, const IbFill *f, uint32_t *vmin, uint32_t *v
         mn = s[i] < mn ? s[i] : mn;
         mx = s[i] > mx ? s[i] : mx;
         memcpy(d + i * 4u, &x, 4);
+        if (h)
+            memcpy(h + i * 4u, &x, 4);
     }
     *vmin = mn + add;
     *vmax = mx + add;
@@ -267,10 +277,13 @@ void homm5_ib_fill(X86 *c) {
         if (f.flush || f.lock)
             ib_fill_calls(c, &f);
 #endif
-        ib_fill_compute(c, &f, &vmin, &vmax);
-        /* The index buffer's host copy takes them now, and the draw that
-         * reads them its vertex range from here, not from the indices. */
-        d3d9_index_filled(rd32(f.entry + 0xcu), f.dst, f.tris * 12u, vmin, vmax);
+        /* The index buffer's host copy takes them too, written here beside
+         * the guest's, and the draw that reads them its vertex range from
+         * here, not from the indices. */
+        const uint32_t ib = rd32(f.entry + 0xcu);
+        uint8_t *h = d3d9_index_host(ib, f.dst, f.tris * 12u);
+        ib_fill_compute(c, &f, h, &vmin, &vmax);
+        d3d9_index_filled(ib, f.dst, f.tris * 12u, vmin, vmax, h != NULL);
         if (c->eip != ret_exp)
             recomp_return(c);
         return;
@@ -298,7 +311,7 @@ void homm5_ib_fill(X86 *c) {
     memcpy(g_mem + E - STK_LO, stk0, STK_N);
     memcpy(g_mem + f.self, fld0, FLD_N);
     memcpy(g_mem + f.dst, idx0, nidx);
-    ib_fill_compute(&n, &f, &vmin, &vmax);
+    ib_fill_compute(&n, &f, NULL, &vmin, &vmax);
     char why[200];
     int bad = nc_state_differs(c, &n, why, sizeof why);
     if (!bad && memcmp(stko, g_mem + E - STK_LO, STK_N) != 0) {

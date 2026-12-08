@@ -126,11 +126,19 @@ void d3d9_prewrite(uint32_t buffer, uint32_t offset, uint32_t bytes);
 /* Direct3D 9 lazy index buffers: native code just wrote `bytes` bytes of
  * 32-bit indices at guest address dst, inside the index buffer whose
  * interface pointer is buffer, under its current Lock, and every index it
- * wrote lies in [vmin, vmax]. The host's copy takes them now and they count
- * as synced until the buffer's next Lock, so the draw that reads them
+ * wrote lies in [vmin, vmax]. The host's copy takes them now (or already has
+ * them: host_written, after writing where d3d9_index_host said) and they
+ * count as synced until the buffer's next Lock, so the draw that reads them
  * neither compares them again nor scans them for the vertices they reach.
  * Nothing may write those bytes again before the next Lock. */
-void d3d9_index_filled(uint32_t buffer, uint32_t dst, uint32_t bytes, uint32_t vmin, uint32_t vmax);
+void d3d9_index_filled(uint32_t buffer, uint32_t dst, uint32_t bytes, uint32_t vmin, uint32_t vmax,
+                       int host_written);
+/* Where in the host's copy native code about to write `bytes` bytes of
+ * 32-bit indices at guest address dst of that index buffer may write the
+ * same bytes too, sparing d3d9_index_filled its copy; null where it may not.
+ * A fill that writes there must then call d3d9_index_filled with
+ * host_written set. */
+uint8_t *d3d9_index_host(uint32_t buffer, uint32_t dst, uint32_t bytes);
 
 /* Offer a DirectDraw display mode, as the host does for its own modes. */
 int ddraw_add_mode(int w, int h, int bpp);

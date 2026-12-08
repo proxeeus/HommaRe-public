@@ -815,6 +815,7 @@ static struct {
     uint64_t recloses, ahead_opened, sticky_kept, verify_bad; // the switches below prot_fault
     uint64_t prewritten;               // pages opened by d3d9_prewrite
     uint64_t fill_spans, fill_bytes;   // draws spanned by native index fills, bytes those took
+    uint64_t scanned;                  // indices draw_index_scan read
     uint64_t unread;                   // pages in a draw's index span its indices miss
 } g_sync_stats;
 static void sync_stats_faults();
@@ -937,7 +938,7 @@ void Dev_Present(X86 *c) {
                     "prot_frame %.2f ms, faults %.1f (%.0f%% next page, %.0f%% also last frame, %.0f%% big buffer), "
                     "changed %.0f KB, index buffers %.0f KB; recloses %.1f, opened ahead %.1f, kept open %.1f, "
                     "verify differences %llu, prewritten %.1f, unread pages skipped %.0f, "
-                    "draws spanned by index fills %.0f (%.0f KB)\n",
+                    "draws spanned by index fills %.0f (%.0f KB), indices scanned %.0f\n",
                     (unsigned long long)g_sync_stats.calls, (unsigned long long)g_sync_stats.pages_stamped,
                     (unsigned long long)g_sync_stats.pages_equal, (unsigned long long)g_sync_stats.pages_copied,
                     g_sync_stats.pages_stamped * 4096.0 / 1048576.0, (unsigned long long)g_sync_stats.locks_noover,
@@ -961,7 +962,8 @@ void Dev_Present(X86 *c) {
                     (double)g_sync_stats.prewritten / std::max<uint64_t>(1, g_sync_stats.frames),
                     (double)g_sync_stats.unread / std::max<uint64_t>(1, g_sync_stats.frames),
                     (double)g_sync_stats.fill_spans / std::max<uint64_t>(1, g_sync_stats.frames),
-                    g_sync_stats.fill_bytes / 1024.0 / std::max<uint64_t>(1, g_sync_stats.frames));
+                    g_sync_stats.fill_bytes / 1024.0 / std::max<uint64_t>(1, g_sync_stats.frames),
+                    (double)g_sync_stats.scanned / std::max<uint64_t>(1, g_sync_stats.frames));
             g_sync_stats = {};
             t0 = now;
         }
@@ -2322,12 +2324,14 @@ static uint32_t g_draw_imin = 0, g_draw_imax = 0;
 static std::vector<uint64_t> g_draw_blk;
 static uint32_t g_draw_blk_lo = 1, g_draw_blk_hi = 0;
 static bool g_draw_blk_ok = false;
+// The indices' least and greatest into mn, mx and their blocks into
+// g_draw_blk (ok false when one is past it), on top of what is there.
 template <typename Index>
-static void draw_index_scan(const Index *ix, uint32_t count) {
-    uint32_t mn = UINT32_MAX, mx = 0, last = UINT32_MAX;
+static void draw_index_scan_into(const Index *ix, uint32_t count, uint32_t &mn, uint32_t &mx,
+                                 bool &ok) {
+    uint32_t last = UINT32_MAX;
     uint64_t *blk = g_draw_blk.data();
     const uint32_t words = (uint32_t)g_draw_blk.size();
-    bool ok = true;
     auto mark = [&](uint32_t b) {
         if (b == last)
             return;
@@ -2362,8 +2366,8 @@ static void draw_index_scan(const Index *ix, uint32_t count) {
                     mark(x[i + k] >> 6);
             }
         }
-        mn = vminvq_u32(vmn);
-        mx = vmaxvq_u32(vmx);
+        mn = std::min(mn, vminvq_u32(vmn));
+        mx = std::max(mx, vmaxvq_u32(vmx));
     } else {
         const uint16_t *x = (const uint16_t *)ix;
         uint16x8_t vmn = vdupq_n_u16(UINT16_MAX), vmx = vdupq_n_u16(0);
@@ -2382,8 +2386,8 @@ static void draw_index_scan(const Index *ix, uint32_t count) {
             }
         }
         if (i) {
-            mn = vminvq_u16(vmn);
-            mx = vmaxvq_u16(vmx);
+            mn = std::min(mn, (uint32_t)vminvq_u16(vmn));
+            mx = std::max(mx, (uint32_t)vmaxvq_u16(vmx));
         }
     }
 #endif
@@ -2393,13 +2397,22 @@ static void draw_index_scan(const Index *ix, uint32_t count) {
         mx = std::max(mx, v);
         mark(v >> 6);
     }
+}
+// The span and blocks g_draw_blk takes from them.
+static void draw_index_set(uint32_t mn, uint32_t mx, bool ok) {
     g_draw_imin = mn;
     g_draw_imax = mx;
     if (mn <= mx) {
         g_draw_blk_lo = mn >> 12;
-        g_draw_blk_hi = std::min(mx >> 12, words - 1);
+        g_draw_blk_hi = std::min(mx >> 12, (uint32_t)g_draw_blk.size() - 1);
     }
     g_draw_blk_ok = ok && mn <= mx;
+}
+template <typename Index> static void draw_index_scan(const Index *ix, uint32_t count) {
+    uint32_t mn = UINT32_MAX, mx = 0;
+    bool ok = true;
+    draw_index_scan_into(ix, count, mn, mx, ok);
+    draw_index_set(mn, mx, ok);
 }
 // The vertex blocks [b0, b1] of g_draw_blk, whole.
 static void draw_blocks_mark(uint32_t b0, uint32_t b1) {
@@ -2409,40 +2422,46 @@ static void draw_blocks_mark(uint32_t b0, uint32_t b1) {
         blk[w] |= (hi == 63 ? ~0ull : (2ull << hi) - 1) & (~0ull << lo);
     }
 }
-// The draw's indices when native fills since the buffer's last Lock wrote
-// exactly [a, b), its bytes (d3d9_index_filled): the span and blocks from what
-// each fill said its vertex numbers were, without reading the indices. Each
-// fill's [vmin, vmax] is marked whole, which may take a block more than its
-// indices reach, never less. The ring Heroes V draws its batches from is
+// The draw's span and vertex blocks [a, b) (its bytes) from what native fills
+// since the buffer's last Lock reported (d3d9_index_filled): each fill's
+// [vmin, vmax] marked whole, which may take a block more than its indices
+// reach, never less; and the bytes between them - what the game's own fill
+// wrote, at the ring's end and after it wraps - scanned as before. False when
+// no report falls in the range. The ring Heroes V draws its batches from is
 // filled this way (homm5_ib_fill): on a dense tilted view the scan read 36 MB
 // of indices a frame.
 static bool draw_index_fills(ComObj *ib, uint64_t a, uint64_t b) {
     GpuMirror &m = mirror_of(ib);
-    if (m.fills.empty() || m.fills_gen != m.lock_gen || g_draw_isize != 4)
+    if (m.fills.empty() || m.fills_gen != m.lock_gen || g_draw_isize != 4 || !ib->pixels)
         return false;
-    auto it = std::lower_bound(m.fills.begin(), m.fills.end(), a,
-                               [](const GpuMirror::Fill &f, uint64_t v) { return f.lo < v; });
-    if (it == m.fills.end() || it->lo != a)
+    auto it = std::upper_bound(m.fills.begin(), m.fills.end(), a,
+                               [](uint64_t v, const GpuMirror::Fill &f) { return v < f.hi; });
+    if (it == m.fills.end() || it->lo >= b)
         return false;
+    const uint8_t *src = gm_ptr(ib->pixels);
     uint32_t mn = UINT32_MAX, mx = 0;
+    bool ok = true;
     uint64_t at = a;
-    auto e = it;
-    for (; e != m.fills.end() && at < b; ++e) {
-        if (e->lo != at)
-            return false;
-        at = e->hi;
-        mn = std::min(mn, e->vmin);
-        mx = std::max(mx, e->vmax);
+    auto gap = [&](uint64_t to) {
+        if (to <= at)
+            return;
+        draw_index_scan_into((const uint32_t *)(src + at), (uint32_t)((to - at) / 4), mn, mx, ok);
+        g_sync_stats.scanned += (to - at) / 4;
+    };
+    for (; it != m.fills.end() && it->lo < b; ++it) {
+        if (it->lo < at && it->hi <= at)
+            continue; // the order written is not always the address order
+        gap(it->lo);
+        if ((it->vmax >> 6) >= (uint64_t)g_draw_blk.size() * 64)
+            ok = false;
+        else
+            draw_blocks_mark(it->vmin >> 6, it->vmax >> 6);
+        mn = std::min(mn, it->vmin);
+        mx = std::max(mx, it->vmax);
+        at = std::max<uint64_t>(at, it->hi);
     }
-    if (at != b || mn > mx || (mx >> 6) >= (uint64_t)g_draw_blk.size() * 64)
-        return false;
-    for (auto f = it; f != e; ++f)
-        draw_blocks_mark(f->vmin >> 6, f->vmax >> 6);
-    g_draw_imin = mn;
-    g_draw_imax = mx;
-    g_draw_blk_lo = mn >> 12;
-    g_draw_blk_hi = mx >> 12;
-    g_draw_blk_ok = true;
+    gap(b);
+    draw_index_set(mn, mx, ok);
     return true;
 }
 static bool draw_index_span(uint32_t *mn, uint32_t *mx) {
@@ -2467,12 +2486,15 @@ static bool draw_index_span(uint32_t *mn, uint32_t *mx) {
             return false;
         // The guest copy is authoritative for a lazy buffer; otherwise the two agree.
         const uint8_t *src = ib->pixels ? gm_ptr(ib->pixels) : ib->blob.data();
-        if (draw_index_fills(ib, a, b))
+        if (draw_index_fills(ib, a, b)) {
             g_sync_stats.fill_spans++;
-        else if (g_draw_isize == 4)
-            draw_index_scan((const uint32_t *)(src + a), g_draw_icount);
-        else
-            draw_index_scan((const uint16_t *)(src + a), g_draw_icount);
+        } else {
+            if (g_draw_isize == 4)
+                draw_index_scan((const uint32_t *)(src + a), g_draw_icount);
+            else
+                draw_index_scan((const uint16_t *)(src + a), g_draw_icount);
+            g_sync_stats.scanned += g_draw_icount;
+        }
     }
     if (g_draw_imin > g_draw_imax)
         return false;
@@ -3415,35 +3437,81 @@ extern "C" void d3d9_prewrite(uint32_t buffer, uint32_t offset, uint32_t bytes) 
 #endif
     recomp_track_range(lo, bytes);
 }
-// native_seam.h. The bytes go into the host copy at once, and every 4 KB
-// page they are on records them as synced under the current Lock (open_sync,
-// as a draw's sync would): the draw that reads them skips the compare, and
-// its span and vertex blocks come from the fills (draw_index_fills). Under
-// page protection only, and only for pages already writable - the fill's own
-// stores made them so; anything else is left to the draws' own sync.
-extern "C" void d3d9_index_filled(uint32_t buffer, uint32_t dst, uint32_t bytes, uint32_t vmin,
-                                  uint32_t vmax) {
 #if D9_PAGE_PROTECT
-    if (!bytes || vmin > vmax || write_track_mode() != 3 || !g_prot)
-        return;
+// The lazy index buffer native index fills report into (d3d9_index_host,
+// d3d9_index_filled) and the bytes' offset in it, or null: under page
+// protection only, a tracked buffer whose host copy exists, 32-bit indices,
+// and every page of the bytes writable: already (the fill's stores made them
+// so), or opened here when `open` - the fill is about to write them, so this
+// is the fault it would take, without the fault. Anything else is left to the
+// draws' own sync.
+static ComObj *index_fill_buffer(uint32_t buffer, uint32_t dst, uint32_t bytes, uint32_t *off,
+                                 bool open) {
+    if (!bytes || write_track_mode() != 3 || !g_prot)
+        return nullptr;
     ComObj *o = com_this(buffer, IF_NONE);
     if (!o || o->kind != K_D3D9IB || !o->pixels || o->rmask != 4 || dst < o->pixels)
-        return;
-    const uint32_t total = (uint32_t)o->blob.size(), off = dst - o->pixels;
-    if (off > total || bytes > total - off)
-        return;
+        return nullptr;
+    const uint32_t total = (uint32_t)o->blob.size();
+    *off = dst - o->pixels;
+    if (*off > total || bytes > total - *off)
+        return nullptr;
     GpuMirror &m = mirror_of(o);
     if (!m.lazy || !m.defined || !m.tracked)
-        return;
+        return nullptr;
     host_page();
     const uint32_t h0 = (dst - g_track_base) >> g_host_page_shift,
                    h1 = (dst + bytes - 1 - g_track_base) >> g_host_page_shift;
     if (h1 >= g_prot_pages)
+        return nullptr;
+    for (uint32_t h = h0; h <= h1; ++h) {
+        if (!g_prot[h])
+            continue;
+        if (!open)
+            return nullptr;
+        d3d9_prewrite(buffer, *off, bytes);
+        for (uint32_t k = h; k <= h1; ++k)
+            if (g_prot[k])
+                return nullptr;
+        break;
+    }
+    return o;
+}
+#endif
+// native_seam.h: where the fill may write the host copy beside the guest's,
+// which spares d3d9_index_filled the copy (36 MB a frame on Rise to Power's
+// forest). The pages stay writable until Present, so the answer holds for
+// the fill that asked.
+extern "C" uint8_t *d3d9_index_host(uint32_t buffer, uint32_t dst, uint32_t bytes) {
+#if D9_PAGE_PROTECT
+    uint32_t off = 0;
+    ComObj *o = index_fill_buffer(buffer, dst, bytes, &off, true);
+    return o ? o->blob.data() + off : nullptr;
+#else
+    (void)buffer, (void)dst, (void)bytes;
+    return nullptr;
+#endif
+}
+// native_seam.h. The bytes go into the host copy at once (the fill wrote them
+// there itself when host_written), and every 4 KB page they are on records
+// them as synced under the current Lock (open_sync, as a draw's sync would):
+// the draw that reads them skips the compare, and its span and vertex blocks
+// come from the fills (draw_index_fills).
+extern "C" void d3d9_index_filled(uint32_t buffer, uint32_t dst, uint32_t bytes, uint32_t vmin,
+                                  uint32_t vmax, int host_written) {
+#if D9_PAGE_PROTECT
+    uint32_t off = 0;
+    ComObj *o = vmin <= vmax ? index_fill_buffer(buffer, dst, bytes, &off, false) : nullptr;
+    if (!o) {
+        // The host copy already holds what the fill wrote there, so a draw's
+        // compare would find nothing to send: it goes to the GPU now.
+        ComObj *b = host_written ? com_this(buffer, IF_NONE) : nullptr;
+        if (b && b->kind == K_D3D9IB && b->pixels && dst >= b->pixels)
+            gpu_upload_run(b, mirror_of(b), dst - b->pixels, dst - b->pixels + bytes);
         return;
-    for (uint32_t h = h0; h <= h1; ++h)
-        if (g_prot[h])
-            return;
-    const uint32_t page = 0x1000u;
+    }
+    GpuMirror &m = mirror_of(o);
+    const uint32_t total = (uint32_t)o->blob.size(), page = 0x1000u;
     if (m.verified.size() != (total + page - 1) / page)
         m.verified.assign((total + page - 1) / page, 0);
     if (m.open_sync.size() != m.verified.size())
@@ -3453,7 +3521,8 @@ extern "C" void d3d9_index_filled(uint32_t buffer, uint32_t dst, uint32_t bytes,
         m.fills_gen = m.lock_gen;
     }
     m.fills.push_back({off, off + bytes, vmin, vmax});
-    memcpy(o->blob.data() + off, gm_ptr(dst), bytes);
+    if (!host_written)
+        memcpy(o->blob.data() + off, gm_ptr(dst), bytes);
     for (uint32_t p = off & ~(page - 1); p < off + bytes; p += page) {
         const uint32_t a = std::max(p, off) - p, e = std::min(p + page, off + bytes) - p;
         uint64_t &os = m.open_sync[p / page];
@@ -3469,7 +3538,7 @@ extern "C" void d3d9_index_filled(uint32_t buffer, uint32_t dst, uint32_t bytes,
     m.send_hi = off + bytes;
     g_sync_stats.fill_bytes += bytes;
 #else
-    (void)buffer, (void)dst, (void)bytes, (void)vmin, (void)vmax;
+    (void)buffer, (void)dst, (void)bytes, (void)vmin, (void)vmax, (void)host_written;
 #endif
 }
 extern "C" void d3d9_vfetch_size(uint32_t k, uint32_t bytes) {

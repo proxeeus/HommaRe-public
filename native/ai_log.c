@@ -1,8 +1,10 @@
 /* native/ai_log.c - the game's own AI logs (Tribes of the East).
  *
  * H5_Game.exe still writes Nival's AI logs, but each sits behind a byte that
- * nothing in the shipped game sets. RECOMP_HOMM5_AI_LOG sets them:
- *   1 (or on)     adventure, combat and actions
+ * nothing in the shipped game sets. This build sets them for every game, so a
+ * playtest always leaves logs; RECOMP_HOMM5_AI_LOG picks others:
+ *   unset, 1, on  adventure, combat and actions
+ *   0 or off      none
  *   all           all five
  *   a comma list  of these names:
  *   adventure     ai_#N.log, one per computer player (N its slot, 1 to 8):
@@ -65,16 +67,16 @@ static const struct {
     {"scores", LOG_SCORES},       {"actions", LOG_ACTIONS},
 };
 
-/* The logs RECOMP_HOMM5_AI_LOG asks for, read once. */
+/* The logs to write, read once: RECOMP_HOMM5_AI_LOG, or the default set. */
 static int ai_log_wanted(void) {
     static int wanted = -1;
     if (wanted >= 0)
         return wanted;
     const char *v = getenv("RECOMP_HOMM5_AI_LOG");
     int m = 0;
-    if (!v || !*v || !strcmp(v, "0")) {
+    if (v && (!strcmp(v, "0") || !strcmp(v, "off"))) {
         m = 0;
-    } else if (!strcmp(v, "1") || !strcmp(v, "on")) {
+    } else if (!v || !*v || !strcmp(v, "1") || !strcmp(v, "on")) {
         m = LOG_ADVENTURE | LOG_COMBAT | LOG_ACTIONS;
     } else if (!strcmp(v, "all")) {
         m = LOG_ALL;

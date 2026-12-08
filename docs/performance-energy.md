@@ -294,3 +294,5 @@ Interleaved runs (M2 Pro):
 | The far tilted view of 2026-12-06 (1995 draws, 906 k triangles) | 46.2 · 46.0 fps | – | 46.7 · 46.7 fps |
 
 F8 probe frames on the save: the shadow map identical; the main view and the reflection differ only in the flicker of the fire glows, which a build running at another frame rate catches at another phase (two runs of the same build: 0.22% and 0.01% of pixels; the new build against the installed: 1.11% and 0.96%, all in those glows). Beyond this, the save's frame is the reflection and shadow passes, animation, and the rest of the draw path, none above a few percent alone: more than ~31 fps on a view this dense needs work moved off the game thread.
+
+**Paused here (2026-12-08).** Where it stands, where the time goes and the options left, with how to measure: [fps-future-work.md](fps-future-work.md).

@@ -131,6 +131,10 @@ void fn_50011890(X86 *c);
 /* granny2.dll 500127b0: the knot interval search before each curve sample. */
 void fn_500127b0(X86 *c);
 #define GRANNY_KNOT_SEARCH_ORIG fn_500127b0
+/* native/granny.c: the SSE quaternion-to-matrix composite granny2 picks by
+ * CPUID (500108a0); not checked in the base game's granny2. */
+void fn_50010900(X86 *c);
+#define GRANNY_QUAT_MATRIX_ORIG fn_50010900
 /* granny2.dll 50028950: one weighted local transform into the blend
  * accumulator, and the orientation threshold it compares with. */
 void fn_50028950(X86 *c);

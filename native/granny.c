@@ -600,3 +600,240 @@ void granny_pose_finish(X86 *c) {
     free(before);
     free(orig);
 }
+
+#ifdef GRANNY_QUAT_MATRIX_ORIG
+/* The ToE granny2's 50010900 (cdecl: translation 3, rotation quaternion 4,
+ * parent 4x4, local 3 rows (stride 16), out 4x4, scratch 4x4): the SSE
+ * member of the four routines granny2 picks by CPUID at 500108a0 - a rotation
+ * matrix from the quaternion, scaled by the local rows and put under the
+ * parent, the translation through the parent too. Straight-line packed
+ * single arithmetic. Translated, each MULPS/ADDPS became four scalar float
+ * operations (585 ARM instructions, 105 scalar multiplies): 1.6% of the game
+ * thread on Rise to Power's forest. Here each SSE instruction is one 4-lane
+ * operation in the same order, generated from the listing: IEEE single
+ * operations under the same FPCR as the translation's, so bit for bit its
+ * results. The guest is left as the original leaves it: the XMM registers,
+ * the scratch and out matrices, the three pushed slots (the first holds a
+ * float the code parked there, which POP ECX then takes), ESI and EDI. */
+typedef float v4f __attribute__((ext_vector_type(4)));
+static inline v4f ld4(uint32_t a) {
+    return (v4f){rdf32(a), rdf32(a + 4u), rdf32(a + 8u), rdf32(a + 12u)};
+}
+static inline void st4(uint32_t a, v4f v) {
+    wrf32(a, v.x);
+    wrf32(a + 4u, v.y);
+    wrf32(a + 8u, v.z);
+    wrf32(a + 12u, v.w);
+}
+static void quat_matrix_compute(X86 *c) {
+    uint32_t eax = c->r[0], ecx = c->r[1], edx = c->r[2], esi = c->r[6], edi = c->r[7], esp = c->r[4];
+    v4f x0, x1, x2, x3, x4, x5, x6, x7;
+    memcpy(&x0, c->xmm[0], 16);
+    memcpy(&x1, c->xmm[1], 16);
+    memcpy(&x2, c->xmm[2], 16);
+    memcpy(&x3, c->xmm[3], 16);
+    memcpy(&x4, c->xmm[4], 16);
+    memcpy(&x5, c->xmm[5], 16);
+    memcpy(&x6, c->xmm[6], 16);
+    memcpy(&x7, c->xmm[7], 16);
+    esp -= 4u; wr32(esp, ecx); /* 50010900 PUSH ECX */
+    esp -= 4u; wr32(esp, esi); /* 50010901 PUSH ESI */
+    esp -= 4u; wr32(esp, edi); /* 50010902 PUSH EDI */
+    eax = rd32(esp + 0x14u); /* 50010903 MOV EAX,dword ptr [ESP + 0x14] */
+    ecx = rd32(esp + 0x18u); /* 50010907 MOV ECX,dword ptr [ESP + 0x18] */
+    edx = rd32(esp + 0x20u); /* 5001090b MOV EDX,dword ptr [ESP + 0x20] */
+    edi = rd32(esp + 0x24u); /* 5001090f MOV EDI,dword ptr [ESP + 0x24] */
+    x0 = ld4(eax); /* 50010913 MOVUPS XMM0,xmmword ptr [EAX] */
+    eax = rd32(esp + 0x1cu); /* 50010916 MOV EAX,dword ptr [ESP + 0x1c] */
+    x6 = x0; /* 50010926 MOVAPS XMM6,XMM0 */
+    x2 = x0; /* 50010929 MOVAPS XMM2,XMM0 */
+    x3 = x0; /* 5001092c MOVAPS XMM3,XMM0 */
+    x4 = x0; /* 5001092f MOVAPS XMM4,XMM0 */
+    x0 = __builtin_shufflevector(x0, x0, 0, 0, 5, 6); /* 50010932 SHUFPS XMM0,XMM0,0x90 */
+    x6 = __builtin_shufflevector(x6, x6, 0, 2, 4, 5); /* 50010936 SHUFPS XMM6,XMM6,0x48 */
+    x0 = x0 * x6; /* 5001093a MULPS XMM0,XMM6 */
+    x2 = __builtin_shufflevector(x2, x2, 0, 3, 7, 4); /* 5001093d SHUFPS XMM2,XMM2,0x3c */
+    x2 = x2 * x3; /* 50010941 MULPS XMM2,XMM3 */
+    x4 = x4 * x4; /* 50010944 MULPS XMM4,XMM4 */
+    x0 = x0 + x0; /* 50010947 ADDPS XMM0,XMM0 */
+    x2 = x2 + x2; /* 5001094a ADDPS XMM2,XMM2 */
+    x4 = x4 + x4; /* 5001094d ADDPS XMM4,XMM4 */
+    x1 = x0; /* 50010950 MOVAPS XMM1,XMM0 */
+    x0 = x0 + x2; /* 50010953 ADDPS XMM0,XMM2 */
+    x1 = x1 - x2; /* 50010956 SUBPS XMM1,XMM2 */
+    x3 = x4; /* 50010959 MOVAPS XMM3,XMM4 */
+    x2.x = x4.x; /* 5001095c MOVSS XMM2,XMM4 */
+    x6.x = x4.x; /* 50010960 MOVSS XMM6,XMM4 */
+    x7 = (v4f){rdf32(0x50056634u), 0.0f, 0.0f, 0.0f}; /* 50010964 MOVSS XMM7,dword ptr [0x50056634] */
+    x4 = __builtin_shufflevector(x4, x4, 2, 0, 4, 4); /* 5001096c SHUFPS XMM4,XMM4,0x2 */
+    x3 = __builtin_shufflevector(x3, x4, 1, 0, 4, 4); /* 50010970 SHUFPS XMM3,XMM4,0x1 */
+    x1.x = x7.x; /* 50010974 MOVSS XMM1,XMM7 */
+    x0.x = x7.x; /* 50010978 MOVSS XMM0,XMM7 */
+    x6.x = x6.x + x4.x; /* 5001097c ADDSS XMM6,XMM4 */
+    x4.x = x4.x + x3.x; /* 50010980 ADDSS XMM4,XMM3 */
+    x2.x = x2.x + x3.x; /* 50010984 ADDSS XMM2,XMM3 */
+    x0.x = x0.x - x6.x; /* 50010988 SUBSS XMM0,XMM6 */
+    x1.x = x1.x - x4.x; /* 5001098c SUBSS XMM1,XMM4 */
+    x7.x = x7.x - x2.x; /* 50010990 SUBSS XMM7,XMM2 */
+    wrf32(esp + 0x8u, x7.x); /* 50010994 MOVSS dword ptr [ESP + 0x8],XMM7 */
+    esi = rd32(esp + 0x10u); /* 5001099a MOV ESI,dword ptr [ESP + 0x10] */
+    x2.x = x1.x; /* 5001099e MOVSS XMM2,XMM1 */
+    x3 = x0; /* 500109a2 MOVAPS XMM3,XMM0 */
+    x4 = x1; /* 500109a5 MOVAPS XMM4,XMM1 */
+    x2 = __builtin_shufflevector(x2, x2, 0, 0, 4, 4); /* 500109a8 SHUFPS XMM2,XMM2,0x0 */
+    x3 = __builtin_shufflevector(x3, x3, 2, 2, 6, 6); /* 500109ac SHUFPS XMM3,XMM3,0xaa */
+    x4 = __builtin_shufflevector(x4, x4, 1, 1, 5, 5); /* 500109b0 SHUFPS XMM4,XMM4,0x55 */
+    x2 = x2 * ld4(ecx); /* 500109b4 MULPS XMM2,xmmword ptr [ECX] */
+    x3 = x3 * ld4(ecx + 0x10u); /* 500109b7 MULPS XMM3,xmmword ptr [ECX + 0x10] */
+    x2 = x2 + x3; /* 500109bb ADDPS XMM2,XMM3 */
+    x4 = x4 * ld4(ecx + 0x20u); /* 500109be MULPS XMM4,xmmword ptr [ECX + 0x20] */
+    x2 = x2 + x4; /* 500109c2 ADDPS XMM2,XMM4 */
+    st4(edi, x2); /* 500109c5 MOVAPS xmmword ptr [EDI],XMM2 */
+    x2 = x1; /* 500109c8 MOVAPS XMM2,XMM1 */
+    x3.x = x0.x; /* 500109cb MOVSS XMM3,XMM0 */
+    x4 = x0; /* 500109cf MOVAPS XMM4,XMM0 */
+    x2 = __builtin_shufflevector(x2, x2, 2, 2, 6, 6); /* 500109d2 SHUFPS XMM2,XMM2,0xaa */
+    x3 = __builtin_shufflevector(x3, x3, 0, 0, 4, 4); /* 500109d6 SHUFPS XMM3,XMM3,0x0 */
+    x4 = __builtin_shufflevector(x4, x4, 3, 3, 7, 7); /* 500109da SHUFPS XMM4,XMM4,0xff */
+    x2 = x2 * ld4(ecx); /* 500109de MULPS XMM2,xmmword ptr [ECX] */
+    x3 = x3 * ld4(ecx + 0x10u); /* 500109e1 MULPS XMM3,xmmword ptr [ECX + 0x10] */
+    x2 = x2 + x3; /* 500109e5 ADDPS XMM2,XMM3 */
+    x4 = x4 * ld4(ecx + 0x20u); /* 500109e8 MULPS XMM4,xmmword ptr [ECX + 0x20] */
+    x2 = x2 + x4; /* 500109ec ADDPS XMM2,XMM4 */
+    st4(edi + 0x10u, x2); /* 500109ef MOVAPS xmmword ptr [EDI + 0x10],XMM2 */
+    x4 = (v4f){rdf32(esp + 0x8u), 0.0f, 0.0f, 0.0f}; /* 500109f3 MOVSS XMM4,dword ptr [ESP + 0x8] */
+    x0 = __builtin_shufflevector(x0, x0, 1, 1, 5, 5); /* 500109f9 SHUFPS XMM0,XMM0,0x55 */
+    x1 = __builtin_shufflevector(x1, x1, 3, 3, 7, 7); /* 500109fd SHUFPS XMM1,XMM1,0xff */
+    x4 = __builtin_shufflevector(x4, x4, 0, 0, 4, 4); /* 50010a01 SHUFPS XMM4,XMM4,0x0 */
+    x0 = x0 * ld4(ecx); /* 50010a05 MULPS XMM0,xmmword ptr [ECX] */
+    x1 = x1 * ld4(ecx + 0x10u); /* 50010a08 MULPS XMM1,xmmword ptr [ECX + 0x10] */
+    x0 = x0 + x1; /* 50010a0c ADDPS XMM0,XMM1 */
+    x4 = x4 * ld4(ecx + 0x20u); /* 50010a0f MULPS XMM4,xmmword ptr [ECX + 0x20] */
+    x0 = x0 + x4; /* 50010a13 ADDPS XMM0,XMM4 */
+    st4(edi + 0x20u, x0); /* 50010a16 MOVAPS xmmword ptr [EDI + 0x20],XMM0 */
+    x2 = (v4f){rdf32(esi), 0.0f, 0.0f, 0.0f}; /* 50010a1a MOVSS XMM2,dword ptr [ESI] */
+    x3 = (v4f){rdf32(esi + 0x4u), 0.0f, 0.0f, 0.0f}; /* 50010a1e MOVSS XMM3,dword ptr [ESI + 0x4] */
+    x4 = (v4f){rdf32(esi + 0x8u), 0.0f, 0.0f, 0.0f}; /* 50010a23 MOVSS XMM4,dword ptr [ESI + 0x8] */
+    x2 = __builtin_shufflevector(x2, x2, 0, 0, 4, 4); /* 50010a28 SHUFPS XMM2,XMM2,0x0 */
+    x3 = __builtin_shufflevector(x3, x3, 0, 0, 4, 4); /* 50010a2c SHUFPS XMM3,XMM3,0x0 */
+    x4 = __builtin_shufflevector(x4, x4, 0, 0, 4, 4); /* 50010a30 SHUFPS XMM4,XMM4,0x0 */
+    x2 = x2 * ld4(ecx); /* 50010a34 MULPS XMM2,xmmword ptr [ECX] */
+    x3 = x3 * ld4(ecx + 0x10u); /* 50010a37 MULPS XMM3,xmmword ptr [ECX + 0x10] */
+    x2 = x2 + x3; /* 50010a3b ADDPS XMM2,XMM3 */
+    x4 = x4 * ld4(ecx + 0x20u); /* 50010a3e MULPS XMM4,xmmword ptr [ECX + 0x20] */
+    x2 = x2 + ld4(ecx + 0x30u); /* 50010a42 ADDPS XMM2,xmmword ptr [ECX + 0x30] */
+    x2 = x2 + x4; /* 50010a46 ADDPS XMM2,XMM4 */
+    st4(edi + 0x30u, x2); /* 50010a49 MOVAPS xmmword ptr [EDI + 0x30],XMM2 */
+    x5 = (v4f){rdf32(eax), 0.0f, 0.0f, 0.0f}; /* 50010a4d MOVSS XMM5,dword ptr [EAX] */
+    x2 = (v4f){rdf32(eax + 0x4u), 0.0f, 0.0f, 0.0f}; /* 50010a51 MOVSS XMM2,dword ptr [EAX + 0x4] */
+    x3 = (v4f){rdf32(eax + 0x8u), 0.0f, 0.0f, 0.0f}; /* 50010a56 MOVSS XMM3,dword ptr [EAX + 0x8] */
+    x5 = __builtin_shufflevector(x5, x5, 0, 0, 4, 4); /* 50010a5b SHUFPS XMM5,XMM5,0x0 */
+    x2 = __builtin_shufflevector(x2, x2, 0, 0, 4, 4); /* 50010a5f SHUFPS XMM2,XMM2,0x0 */
+    x3 = __builtin_shufflevector(x3, x3, 0, 0, 4, 4); /* 50010a63 SHUFPS XMM3,XMM3,0x0 */
+    x5 = x5 * ld4(edi); /* 50010a67 MULPS XMM5,xmmword ptr [EDI] */
+    x2 = x2 * ld4(edi + 0x10u); /* 50010a6a MULPS XMM2,xmmword ptr [EDI + 0x10] */
+    x5 = x5 + x2; /* 50010a6e ADDPS XMM5,XMM2 */
+    x3 = x3 * ld4(edi + 0x20u); /* 50010a71 MULPS XMM3,xmmword ptr [EDI + 0x20] */
+    x5 = x5 + x3; /* 50010a75 ADDPS XMM5,XMM3 */
+    x6 = (v4f){rdf32(eax + 0x10u), 0.0f, 0.0f, 0.0f}; /* 50010a78 MOVSS XMM6,dword ptr [EAX + 0x10] */
+    x2 = (v4f){rdf32(eax + 0x14u), 0.0f, 0.0f, 0.0f}; /* 50010a7d MOVSS XMM2,dword ptr [EAX + 0x14] */
+    x3 = (v4f){rdf32(eax + 0x18u), 0.0f, 0.0f, 0.0f}; /* 50010a82 MOVSS XMM3,dword ptr [EAX + 0x18] */
+    x6 = __builtin_shufflevector(x6, x6, 0, 0, 4, 4); /* 50010a87 SHUFPS XMM6,XMM6,0x0 */
+    x2 = __builtin_shufflevector(x2, x2, 0, 0, 4, 4); /* 50010a8b SHUFPS XMM2,XMM2,0x0 */
+    x3 = __builtin_shufflevector(x3, x3, 0, 0, 4, 4); /* 50010a8f SHUFPS XMM3,XMM3,0x0 */
+    x6 = x6 * ld4(edi); /* 50010a93 MULPS XMM6,xmmword ptr [EDI] */
+    x2 = x2 * ld4(edi + 0x10u); /* 50010a96 MULPS XMM2,xmmword ptr [EDI + 0x10] */
+    x6 = x6 + x2; /* 50010a9a ADDPS XMM6,XMM2 */
+    x3 = x3 * ld4(edi + 0x20u); /* 50010a9d MULPS XMM3,xmmword ptr [EDI + 0x20] */
+    x6 = x6 + x3; /* 50010aa1 ADDPS XMM6,XMM3 */
+    x7 = (v4f){rdf32(eax + 0x20u), 0.0f, 0.0f, 0.0f}; /* 50010aa4 MOVSS XMM7,dword ptr [EAX + 0x20] */
+    x2 = (v4f){rdf32(eax + 0x24u), 0.0f, 0.0f, 0.0f}; /* 50010aa9 MOVSS XMM2,dword ptr [EAX + 0x24] */
+    x3 = (v4f){rdf32(eax + 0x28u), 0.0f, 0.0f, 0.0f}; /* 50010aae MOVSS XMM3,dword ptr [EAX + 0x28] */
+    x7 = __builtin_shufflevector(x7, x7, 0, 0, 4, 4); /* 50010ab3 SHUFPS XMM7,XMM7,0x0 */
+    x2 = __builtin_shufflevector(x2, x2, 0, 0, 4, 4); /* 50010ab7 SHUFPS XMM2,XMM2,0x0 */
+    x3 = __builtin_shufflevector(x3, x3, 0, 0, 4, 4); /* 50010abb SHUFPS XMM3,XMM3,0x0 */
+    x7 = x7 * ld4(edi); /* 50010abf MULPS XMM7,xmmword ptr [EDI] */
+    x2 = x2 * ld4(edi + 0x10u); /* 50010ac2 MULPS XMM2,xmmword ptr [EDI + 0x10] */
+    x7 = x7 + x2; /* 50010ac6 ADDPS XMM7,XMM2 */
+    x3 = x3 * ld4(edi + 0x20u); /* 50010ac9 MULPS XMM3,xmmword ptr [EDI + 0x20] */
+    x7 = x7 + x3; /* 50010acd ADDPS XMM7,XMM3 */
+    x4 = (v4f){rdf32(eax + 0x30u), 0.0f, 0.0f, 0.0f}; /* 50010ad0 MOVSS XMM4,dword ptr [EAX + 0x30] */
+    x2 = (v4f){rdf32(eax + 0x34u), 0.0f, 0.0f, 0.0f}; /* 50010ad5 MOVSS XMM2,dword ptr [EAX + 0x34] */
+    x3 = (v4f){rdf32(eax + 0x38u), 0.0f, 0.0f, 0.0f}; /* 50010ada MOVSS XMM3,dword ptr [EAX + 0x38] */
+    x4 = __builtin_shufflevector(x4, x4, 0, 0, 4, 4); /* 50010adf SHUFPS XMM4,XMM4,0x0 */
+    x2 = __builtin_shufflevector(x2, x2, 0, 0, 4, 4); /* 50010ae3 SHUFPS XMM2,XMM2,0x0 */
+    x3 = __builtin_shufflevector(x3, x3, 0, 0, 4, 4); /* 50010ae7 SHUFPS XMM3,XMM3,0x0 */
+    x4 = x4 * ld4(edi); /* 50010aeb MULPS XMM4,xmmword ptr [EDI] */
+    x2 = x2 * ld4(edi + 0x10u); /* 50010aee MULPS XMM2,xmmword ptr [EDI + 0x10] */
+    x4 = x4 + x2; /* 50010af2 ADDPS XMM4,XMM2 */
+    x3 = x3 * ld4(edi + 0x20u); /* 50010af5 MULPS XMM3,xmmword ptr [EDI + 0x20] */
+    x4 = x4 + ld4(edi + 0x30u); /* 50010af9 ADDPS XMM4,xmmword ptr [EDI + 0x30] */
+    x4 = x4 + x3; /* 50010afd ADDPS XMM4,XMM3 */
+    st4(edx, x5); /* 50010b00 MOVAPS xmmword ptr [EDX],XMM5 */
+    st4(edx + 0x10u, x6); /* 50010b03 MOVAPS xmmword ptr [EDX + 0x10],XMM6 */
+    st4(edx + 0x20u, x7); /* 50010b07 MOVAPS xmmword ptr [EDX + 0x20],XMM7 */
+    st4(edx + 0x30u, x4); /* 50010b0b MOVAPS xmmword ptr [EDX + 0x30],XMM4 */
+    edi = rd32(esp); esp += 4u; /* 50010b0f POP EDI */
+    esi = rd32(esp); esp += 4u; /* 50010b10 POP ESI */
+    ecx = rd32(esp); esp += 4u; /* 50010b11 POP ECX */
+    memcpy(c->xmm[0], &x0, 16);
+    memcpy(c->xmm[1], &x1, 16);
+    memcpy(c->xmm[2], &x2, 16);
+    memcpy(c->xmm[3], &x3, 16);
+    memcpy(c->xmm[4], &x4, 16);
+    memcpy(c->xmm[5], &x5, 16);
+    memcpy(c->xmm[6], &x6, 16);
+    memcpy(c->xmm[7], &x7, 16);
+    c->r[0] = eax;
+    c->r[1] = ecx;
+    c->r[2] = edx;
+    c->r[6] = esi;
+    c->r[7] = edi;
+    c->r[4] = esp;
+}
+void granny_quat_matrix(X86 *c) {
+    const int mode = granny_mode();
+    if (mode == 0) {
+        GRANNY_QUAT_MATRIX_ORIG(c);
+        return;
+    }
+    const uint32_t esp = c->r[4], ret_exp = c->ret_expect;
+    if (mode != 3) {
+        quat_matrix_compute(c);
+        granny_ret(c, esp, 0, ret_exp);
+        return;
+    }
+    /* check: what the native version writes (out, scratch, the pushed slots)
+     * and its registers, then the memory put back and the original run. */
+    const uint32_t out = rd32(esp + 0x14u), scratch = rd32(esp + 0x18u);
+    uint8_t m_out[64], m_scr[64], m_stk[12], n_out[64], n_scr[64], n_stk[12];
+    memcpy(m_out, g_mem + out, 64);
+    memcpy(m_scr, g_mem + scratch, 64);
+    memcpy(m_stk, g_mem + esp - 12u, 12);
+    X86 n = *c;
+    quat_matrix_compute(&n);
+    n.eip = rd32(esp);
+    n.r[4] = esp + 4u;
+    memcpy(n_out, g_mem + out, 64);
+    memcpy(n_scr, g_mem + scratch, 64);
+    memcpy(n_stk, g_mem + esp - 12u, 12);
+    memcpy(g_mem + out, m_out, 64);
+    memcpy(g_mem + scratch, m_scr, 64);
+    memcpy(g_mem + esp - 12u, m_stk, 12);
+    GRANNY_QUAT_MATRIX_ORIG(c);
+    static unsigned calls, diffs;
+    ++calls;
+    const int bad = memcmp(n_out, g_mem + out, 64) || memcmp(n_scr, g_mem + scratch, 64) ||
+                    memcmp(n_stk, g_mem + esp - 12u, 12) || memcmp(n.xmm, c->xmm, sizeof c->xmm) ||
+                    n.r[0] != c->r[0] || n.r[1] != c->r[1] || n.r[2] != c->r[2] || n.r[4] != c->r[4] ||
+                    n.r[6] != c->r[6] || n.r[7] != c->r[7] || n.eip != c->eip;
+    if (bad && diffs++ < 20)
+        fprintf(stderr, "[granny] quat_matrix differs (call %u): out %d scratch %d stack %d xmm %d regs %d\n", calls,
+                memcmp(n_out, g_mem + out, 64) != 0, memcmp(n_scr, g_mem + scratch, 64) != 0,
+                memcmp(n_stk, g_mem + esp - 12u, 12) != 0, memcmp(n.xmm, c->xmm, sizeof c->xmm) != 0,
+                n.r[0] != c->r[0] || n.r[1] != c->r[1] || n.r[2] != c->r[2] || n.r[6] != c->r[6] ||
+                    n.r[7] != c->r[7]);
+    if (calls % 1000000u == 0)
+        fprintf(stderr, "[granny] quat_matrix check: %u calls, %u differ\n", calls, diffs);
+}
+#endif

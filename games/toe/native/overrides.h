@@ -97,6 +97,11 @@ void granny_spline_quat(X86 *c);
 void granny_knot_search(X86 *c);
 #define FN_500127b0 granny_knot_search
 
+/* granny2.dll 50010900: the SSE quaternion-to-matrix composite, natively
+ * (native/granny.c; RECOMP_GRANNY_NATIVE=0 the original, check both). */
+void granny_quat_matrix(X86 *c);
+#define FN_50010900 granny_quat_matrix
+
 /* granny2.dll 50028950: the blend accumulator's add, natively (native/granny.c). */
 void granny_pose_accumulate(X86 *c);
 #define FN_50028950 granny_pose_accumulate

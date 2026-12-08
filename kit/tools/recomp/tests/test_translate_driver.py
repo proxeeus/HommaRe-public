@@ -1822,3 +1822,29 @@ def test_flag_cache_reads_a_signed_condition():
     assert lines is not None
     assert "    if ((!fzf_ && fsf_ == fof_)) { goto L_00400010; }" in lines
     assert lines[-1] == "    c->eflags_zf = fzf_; return;"
+
+
+def test_reg_cache_writes_back_only_registers_written_since(monkeypatch):
+    """The general registers are written back by the same dataflow: a call
+    stores the registers written since the last call on any path into it,
+    not every register the function writes."""
+    monkeypatch.setattr(T, "REG_CACHE", True)
+    monkeypatch.setattr(T, "XMM_FLAG_CACHE", False)
+    out = ["static void body_00400000(X86 *c, uint32_t entry_) {",
+           "    switch (entry_) { default: break; }",
+           "    c->r[0] = c->r[1] + 1u;",
+           "    c->r[4] -= 4; wr32(c->r[4], 0x400010u);",
+           "    CALL_FN(00401000);",
+           "    c->r[4] -= 4; wr32(c->r[4], 0x400020u);",
+           "    if (c->r[0]) { goto L_00400030; }",
+           "    c->r[6] = 7u;",
+           "L_00400030: ;",
+           "    CALL_FN(00401000);",
+           "    return;"]
+    lines, _ = T.cache_registers(out, 2)
+    calls = [line for line in lines if "CALL_FN" in line]
+    assert calls[0].strip().startswith("c->r[0] = r0_; c->r[4] = r4_; CALL_FN")
+    # The second: ESP from the push, ESI from the path that falls through;
+    # EAX was not written since the first call.
+    assert calls[1].strip().startswith("c->r[4] = r4_; c->r[6] = r6_; CALL_FN")
+    assert lines[-1] == "    return;"

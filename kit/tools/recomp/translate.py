@@ -53,8 +53,9 @@ FLAG_LIVENESS = "block"
 # game.toml [translate] reg_cache: keep the eight x86 registers in C locals
 # inside each function body (cache_registers), written back to the context only
 # where something else can see them: calls, returns and the helpers that use
-# them. Locals are not reloaded after every guest store, which may alias the
-# context as far as the C compiler knows.
+# them, and only the ones written since the last write-back (cache_state's
+# dataflow). Locals are not reloaded after every guest store, which may alias
+# the context as far as the C compiler knows.
 REG_CACHE = False
 # game.toml [translate] xmm_flag_cache: the same for the XMM registers and
 # the arithmetic flags (CF ZF SF OF PF AF), which every SSE instruction and
@@ -885,10 +886,12 @@ class _Uncacheable(Exception):
 
 class _RegState(object):
     """The eight general registers, c->r[N] as rN_ (reg_cache). Each register
-    is one bit of a mask. Not dirty-tracked: a line that syncs writes back
-    every register the function writes, as reg_cache always has."""
+    is one bit of a mask. Dirty-tracked like the XMM lanes and the flags: a
+    line that syncs writes back only the registers written since the last
+    one (until 2026-12-08 every register the function writes, at every call:
+    seven stores a call in most bodies)."""
     ALL = 0xff
-    tracked = False
+    tracked = True
 
     def scan(self, line):
         refs = _REG_REF.findall(line)
@@ -1084,9 +1087,9 @@ def cache_state(out, prologue, classes):
 
     A tracked class writes back only what is dirty: written since the
     function began or since the last line that synced it, over every path
-    the body's gotos and labels allow (a dataflow to a fixed point). The
-    general registers are not tracked and write back everything the function
-    writes, as reg_cache always has.
+    the body's gotos and labels allow (a dataflow to a fixed point). Every
+    class is tracked; `tracked = False` would write back everything the
+    function writes at every sync.
 
     Returns None, leaving the function as it was, where that rewrite cannot be
     placed safely: setjmp and SEH frames (a longjmp would find stale locals),

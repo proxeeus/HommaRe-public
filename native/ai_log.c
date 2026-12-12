@@ -8,8 +8,9 @@
  *   all           all five
  *   a comma list  of these names:
  *   adventure     ai_#N.log, one per computer player (N its slot, 1 to 8):
- *                 its turns' decisions, flushed line by line. A map's load
- *                 starts them afresh.
+ *                 its turns' decisions, flushed line by line. The game
+ *                 deletes them at every map or save load; here the old ones
+ *                 move to ai-logs/<when last written>/ first.
  *   destinations  aai_destinations.log: every destination search's
  *                 candidates and their values. Large.
  *   combat        combat_ai_spell_log.log: each combat AI move's thinking time,
@@ -34,7 +35,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
+#include "native_seam.h"
+#include "platform/os.h"
 #include "x86.h"
 
 #ifdef RECOMP_OVERRIDE_HEADER
@@ -128,10 +132,42 @@ static void ai_log_set(int which) {
         wr8(HOMM5_AI_LOG_ACTIONS, 1);
 }
 
+/* Moves the last game's adventure logs out of the game's way, together, into
+ * ai-logs/YYYY-MM-DD_HH-MM-SS/ in the profile: the local time the newest of
+ * them was last written. The game may still hold them open; each line is
+ * flushed as it is written, so nothing is lost. A file that cannot be moved
+ * is deleted by the game, as it always was. */
+static void ai_log_keep_old(void) {
+    char from[8][1024], name[96], to[1024];
+    int64_t newest = 0;
+    struct tm t;
+    OsStat st;
+    for (int i = 0; i < 8; ++i) {
+        snprintf(name, sizeof name, "../ai_#%d.log", i + 1);
+        if (!recomp_writable_path(name, from[i], sizeof from[i]) || os_stat(from[i], &st) != 0 ||
+            !st.is_regular || !st.size)
+            from[i][0] = 0;
+        else if (st.mtime > newest)
+            newest = st.mtime;
+    }
+    if (!newest || os_localtime(newest, &t) != 0)
+        return;
+    for (int i = 0; i < 8; ++i) {
+        if (!from[i][0])
+            continue;
+        snprintf(name, sizeof name, "../ai-logs/%04d-%02d-%02d_%02d-%02d-%02d/ai_#%d.log",
+                 t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, i + 1);
+        if (!recomp_writable_path(name, to, sizeof to) || os_rename(from[i], to) != 0)
+            fprintf(stderr, "[ai-log] could not keep %s\n", from[i]);
+    }
+}
+
 /* 00ba9e00 (fastcall: ECX the map's name, or 0 to close): names and resets
  * the eight adventure logs when its flag is set. */
 void homm5_ai_log_open(X86 *c) {
     ai_log_set(LOG_ALL);
+    if (c->r[R_ECX] && (ai_log_wanted() & LOG_ADVENTURE))
+        ai_log_keep_old();
     HOMM5_AI_LOG_OPEN_ORIG(c);
 }
 

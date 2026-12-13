@@ -238,3 +238,10 @@ void homm5_ai_step(X86 *c);
 #define FN_00c37590 homm5_ai_step
 void homm5_queue_clock(X86 *c);
 #define FN_00740130 homm5_queue_clock
+
+/* Where a hero with a jump spell can land (native/ai_jumps.c): the path
+ * search and its landing test. */
+void homm5_path_search(X86 *c);
+#define FN_00bfc790 homm5_path_search
+void homm5_can_land(X86 *c);
+#define FN_00c63030 homm5_can_land

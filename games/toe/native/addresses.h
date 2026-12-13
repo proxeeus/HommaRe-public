@@ -671,3 +671,10 @@ void fn_0050ba90(X86 *c);
 #define HOMM5_WORLD_HEROES 0x5c        /* vector of the heroes on the map */
 #define HOMM5_AI_STEP_ORIG fn_00c37590 /* CPlayerAI: think, give orders */
 #define HOMM5_QUEUE_CLOCK_ORIG fn_00740130
+
+/* The path search and where a jump can land (native/ai_jumps.c). */
+#define HOMM5_PATH_SEARCH_ORIG fn_00bfc790
+#define HOMM5_CAN_LAND_ORIG fn_00c63030
+#define HOMM5_CAN_LAND_RET_SEARCH 0x00bfb138 /* 00bfb090: the search reaches a tile by a jump */
+#define HOMM5_FN_GUARD_REACH 0x00cbce50      /* fastcall world, object, 0: tiles it guards around
+                                              * itself; -1 none, not even its own */

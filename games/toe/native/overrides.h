@@ -252,3 +252,10 @@ void homm5_ai_meet(X86 *c);
 #define FN_00d96800 homm5_ai_meet
 void homm5_ai_destination(X86 *c);
 #define FN_00d94250 homm5_ai_destination
+
+/* Computer players' other towns don't stop building (native/ai_towns.c): one
+ * town's turn, and whether a town can build something. */
+void homm5_ai_town(X86 *c);
+#define FN_00d17df0 homm5_ai_town
+void homm5_can_build(X86 *c);
+#define FN_00acaf50 homm5_can_build

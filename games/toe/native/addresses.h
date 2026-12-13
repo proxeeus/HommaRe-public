@@ -683,3 +683,8 @@ void fn_0050ba90(X86 *c);
 #define HOMM5_AI_MEET_ORIG fn_00d96800
 #define HOMM5_AI_MEET_RET_EVENT 0x00d84896 /* 00d84730: the player's events, "heroes met" */
 #define HOMM5_AI_DESTINATION_ORIG fn_00d94250 /* called by 00d92870, which lists the destinations */
+
+/* A computer player's town has its turn (native/ai_towns.c). */
+#define HOMM5_AI_TOWN_ORIG fn_00d17df0
+#define HOMM5_CAN_BUILD_ORIG fn_00acaf50
+#define HOMM5_AI_TOWN_RET_CAN_BUILD 0x00d1804c /* 00d17df0: can it build its choice */

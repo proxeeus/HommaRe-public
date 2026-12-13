@@ -678,3 +678,8 @@ void fn_0050ba90(X86 *c);
 #define HOMM5_CAN_LAND_RET_SEARCH 0x00bfb138 /* 00bfb090: the search reaches a tile by a jump */
 #define HOMM5_FN_GUARD_REACH 0x00cbce50      /* fastcall world, object, 0: tiles it guards around
                                               * itself; -1 none, not even its own */
+
+/* Two heroes of a computer player meet (native/ai_meetings.c). */
+#define HOMM5_AI_MEET_ORIG fn_00d96800
+#define HOMM5_AI_MEET_RET_EVENT 0x00d84896 /* 00d84730: the player's events, "heroes met" */
+#define HOMM5_AI_DESTINATION_ORIG fn_00d94250 /* called by 00d92870, which lists the destinations */

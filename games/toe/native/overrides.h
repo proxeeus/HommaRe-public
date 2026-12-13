@@ -245,3 +245,10 @@ void homm5_path_search(X86 *c);
 #define FN_00bfc790 homm5_path_search
 void homm5_can_land(X86 *c);
 #define FN_00c63030 homm5_can_land
+
+/* No meeting over and over for nothing (native/ai_meetings.c): two heroes
+ * meet, and whether a thing on the map is a destination. */
+void homm5_ai_meet(X86 *c);
+#define FN_00d96800 homm5_ai_meet
+void homm5_ai_destination(X86 *c);
+#define FN_00d94250 homm5_ai_destination

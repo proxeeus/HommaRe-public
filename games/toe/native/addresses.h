@@ -660,3 +660,12 @@ void fn_0050ba90(X86 *c);
 #define HOMM5_AI_PRICE_RET_CAN_BUILD 0x00acb170 /* 00acaf50: can the town build it */
 #define HOMM5_AI_PRICE_RET_COMMAND 0x00b28c73   /* 00b28b30: CUpgradeTownBuildingCmd runs */
 #define HOMM5_AI_PRICE_RET_TRADE 0x00d180cc     /* 00d17df0: the AI chooses a building */
+
+/* The single player game's order queue and its clock (native/ai_speed.c). */
+#define HOMM5_VT_QUEUE 0x00f65598      /* NWorld::CSinglePlayerTransceiver */
+#define HOMM5_QUEUE_CLOCK 0x10         /* its clock, a CCSTime2 */
+#define HOMM5_QUEUE_TIME 0x14          /* int ms: the steps run so far */
+#define HOMM5_CLOCK_TIME 0x14          /* int ms, in the clock: steps run up to it */
+#define HOMM5_VT_WORLD 0x00faf4bc      /* NWorld::CWorld; +0xa4: busy with a player? (00a53760) */
+#define HOMM5_AI_STEP_ORIG fn_00c37590 /* CPlayerAI: think, give orders */
+#define HOMM5_QUEUE_CLOCK_ORIG fn_00740130

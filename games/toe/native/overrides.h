@@ -231,3 +231,10 @@ void homm5_ai_price_covers(X86 *c);
 #define FN_00a462c0 homm5_ai_price_covers
 void homm5_ai_price_trade(X86 *c);
 #define FN_00dcbb90 homm5_ai_price_trade
+
+/* Computer players' turns without the dead time (native/ai_speed.c): the
+ * AI's step and the order queue's clock. */
+void homm5_ai_step(X86 *c);
+#define FN_00c37590 homm5_ai_step
+void homm5_queue_clock(X86 *c);
+#define FN_00740130 homm5_queue_clock

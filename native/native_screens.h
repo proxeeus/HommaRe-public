@@ -144,6 +144,8 @@ uint32_t ns_question_box(void);
  * j and 1; 0 for a screen with the wheel but no hero; -1 for a screen without
  * the wheel. Game thread. */
 int homm5_skill_wheel_hero(Json *j);
+/* The wheel shows over the game (native/native_screens.c). */
+int homm5_skill_wheel_open(void);
 
 /* Whether native screens are on this run (the launcher's Menus, the env). */
 int ns_screens_on(void);

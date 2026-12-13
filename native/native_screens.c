@@ -251,6 +251,13 @@ static int wheel_state(char *buf, int cap, unsigned *serial) {
     return n;
 }
 
+int homm5_skill_wheel_open(void) {
+    lock();
+    const int open = g_wheel_open;
+    unlock();
+    return open;
+}
+
 int recomp_screen_state(char *buf, int cap, unsigned *serial) {
     lock();
     const int wheel = wheel_state(buf, cap, serial);

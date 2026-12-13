@@ -213,6 +213,14 @@ private final class ScreenHost {
 }
 
 #else
+/// The views' root: the pointer over it is as large as the game's.
+private final class ScreenRootView: NSHostingView<AnyView> {
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        GamePointer.shared.resize(newSize)
+    }
+}
+
 /// The Mac's: the view over the game window's content view (the SDL Metal
 /// view), its mouse and keys taken while it shows.
 private final class ScreenHost {
@@ -224,6 +232,7 @@ private final class ScreenHost {
     func show(in root: NSView, state: Data, command: ScreenCommandFn?) {
         if view == nil { Kit.warm() }
         store.command = command
+        GamePointer.shared.show(in: root.bounds.size)
         let before = store.screen, reopened = view?.superview == nil
         store.load(state)
         if let v = view, store.screen != before || reopened { snapshot(v) }
@@ -239,7 +248,7 @@ private final class ScreenHost {
             v.window?.makeFirstResponder(v)
             return
         }
-        let v = NSHostingView(rootView: AnyView(ScreenRoot().environmentObject(store)))
+        let v = ScreenRootView(rootView: AnyView(ScreenRoot().environmentObject(store)))
         v.alphaValue = 0
         view = v
         attach(v, to: root)
@@ -265,6 +274,7 @@ private final class ScreenHost {
 
     func hide() {
         guard let v = view else { return }
+        GamePointer.shared.hide()
         NSAnimationContext.runAnimationGroup({ $0.duration = 0.12; v.animator().alphaValue = 0 }) {
             if v.alphaValue == 0 {
                 v.removeFromSuperview()

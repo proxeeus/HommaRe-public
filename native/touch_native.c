@@ -675,9 +675,10 @@ void NT_FN_EDGE_SCROLL(X86 *c);
 /* 0070ded0 CCursor::GetEdgeScroll(ECX cursor; float out[2], int *cursor_id),
  * RET 8: no edge scrolls while native touch is in charge. A finger near the
  * edge of the picture means what is there, not "scroll"; the map follows a
- * drag instead. */
+ * drag instead. None under the skill wheel either: the game's cursor rests
+ * where it was when the wheel opened, the edge included. */
 void homm5_edge_scroll(X86 *c) {
-    if (!nt_on()) {
+    if (!nt_on() && !homm5_skill_wheel_open()) {
         NT_FN_EDGE_SCROLL(c);
         return;
     }

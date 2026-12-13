@@ -52,6 +52,11 @@
   for its view goes through `recomp_screen_command`: HommaRe's J (by scancode,
   whatever the layout) asks for the skill wheel, and Escape or J while a view shows
   sends `{"do": "escape"}`.
+- The pointer over a view is the system's, shown while the view is up (the game draws
+  its own into its picture, under the view), and the game does not follow the mouse
+  until the view closes. The module may give it the game's look: it exports
+  `recomp_native_screens_pointer(set)` and calls `set` with a picture and its hot spot
+  (`sdl/native_screen_mac.mm`); without it, the system's arrow.
 - `RECOMP_NATIVE_SCREENS_SNAPSHOT=<file.png>` (Mac): each view, a moment after it
   opens, into `<file>-<n>-<screen>.png`, to check a view without the screen.
 

@@ -229,7 +229,7 @@ struct BackButton: View {
 /// A picture button pressed: a little darker.
 struct PressDim: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.brightness(configuration.isPressed ? -0.15 : 0)
+        configuration.label.brightness(configuration.isPressed ? -0.15 : 0).clickable()
     }
 }
 

@@ -95,6 +95,7 @@ static volatile int g_hover = -1; /* RECOMP_TOUCH_HOVER_*, from the host */
  * not still loading). Every game links it. */
 int homm5_map_camera_live(void);
 int homm5_zoom_camera_live(void); /* the same for a battle's */
+int homm5_skill_wheel_open(void); /* native/native_screens.c: the wheel shows over the game */
 
 void recomp_touch_hover(int state) {
     g_hover = state;
@@ -391,8 +392,19 @@ void HOMM5_FN_CURSOR_DRAW(X86 *c);
  * the picture that says which side the attack comes from or whether a shot
  * is at the penalty. While the battlefield shows an action's cursor, and so
  * its hint, Draw takes the software path: the game's own texture where a Mac
- * shows it, which the hint is already placed against. */
+ * shows it, which the hint is already placed against.
+ *
+ * Under the skill wheel the cursor is not drawn: the pointer is the host's,
+ * over the wheel (native-screens/GamePointer.swift), and this one would show
+ * through below it. */
 void homm5_cursor_draw(X86 *c) {
+    if (homm5_skill_wheel_open()) {
+        const uint32_t id = rd32(CURSOR_ID);
+        wr32(CURSOR_ID, CUR_INVISIBLE);
+        HOMM5_FN_CURSOR_DRAW(c);
+        wr32(CURSOR_ID, id);
+        return;
+    }
     const uint8_t hw = rd8(CURSOR_HW);
     const uint32_t screen = hw && battle_cursor_wanted() ? top_screen() : 0;
     if (screen && peek32(screen) == VT_COMBAT && !screen_modal(screen, SUB_COMBAT) &&

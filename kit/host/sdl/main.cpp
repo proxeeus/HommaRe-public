@@ -509,8 +509,22 @@ bool g_pointer_hidden = false;
 // settings page (which is navigated with a real cursor) is up. g_os_cursor_hidden is what SDL was told.
 bool g_idle_hidden = false, g_os_cursor_hidden = false;
 uint64_t g_pointer_active_ms = 0;
+// A native screen is up (the game's undrawn screen beneath it, or the Mac's
+// skill wheel over the game): the system keyboard is the native view's, not
+// the game's text input (sync_native_screen).
+static bool g_native_screen_up = false;
+// The Mac's view over the game has the pointer: the game's own cursor is in
+// its picture, under the view, so the system's shows instead, and the game
+// does not follow it.
+static bool view_has_pointer() {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    return g_native_screen_up;
+#else
+    return false;
+#endif
+}
 void reconcile_os_cursor() {
-    const bool hide = g_pointer_hidden || g_idle_hidden;
+    const bool hide = (g_pointer_hidden && !view_has_pointer()) || g_idle_hidden;
     if (hide == g_os_cursor_hidden)
         return;
     if (hide)
@@ -548,7 +562,7 @@ void update_idle_cursor() {
     // running (the device took the game's draws) counts as the game's picture too (RC5 launcher log, 2 Oct 2026).
     const bool primary = ddraw_gdi_primary_active() || host_d9_active() != 0, focus = g_window && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS),
                page = host_page_visible() || mods_controls_editing();
-    const bool want = idle && primary && focus && !page && !g_close_requested;
+    const bool want = idle && primary && focus && !page && !view_has_pointer() && !g_close_requested;
     if (want != g_idle_hidden) {
         g_idle_hidden = want;
         reconcile_os_cursor();
@@ -556,7 +570,7 @@ void update_idle_cursor() {
         printf("[host] cursor: %s (idle %d, game picture %d, window focus %d, settings page %d)\n",
                want ? "hidden" : "shown", int(idle), int(primary), int(focus), int(page));
         fflush(stdout);
-    } else if (!want && idle) {
+    } else if (!want && idle && !view_has_pointer()) {
         // Idle but kept visible: say why at most once a minute.
         static uint64_t last_ms = 0;
         const uint64_t now = SDL_GetTicks();
@@ -723,7 +737,7 @@ bool pointer_in_window_points(double *px, double *py) {
 }
 
 void sample_captured_pointer() {
-    if (g_pointer_confinement.empty())
+    if (g_pointer_confinement.empty() || view_has_pointer())
         return;
     double px, py;
     if (!pointer_in_window_points(&px, &py))
@@ -1114,11 +1128,6 @@ void push_trackpad_actions(const std::vector<TrackpadAction> &actions) {
         queue_or_apply(p);
     }
 }
-
-// A native screen is up (the game's undrawn screen beneath it, or the Mac's
-// skill wheel over the game): the system keyboard is the native view's, not
-// the game's text input (sync_native_screen).
-static bool g_native_screen_up = false;
 
 [[maybe_unused]] bool on_trackpad(const TrackpadEvent &e) {
     // A native view over the game (the Mac's skill wheel): its scrolls and
@@ -2498,6 +2507,7 @@ void sync_native_screen() {
         if (!shown)
             platform_ui_native_screen(g_window, sample.c_str(), native_screen_sample_command);
         shown = true;
+        reconcile_os_cursor();
         return;
     }
     int n = recomp_screen_state(buf.data(), int(buf.size()), &serial);
@@ -2512,12 +2522,15 @@ void sync_native_screen() {
         // moment, a message box closed): it is shown again, not "unchanged".
         serial = 0;
         platform_ui_native_screen(g_window, nullptr, recomp_screen_command);
+        // The game's cursor goes to where the pointer is by now.
+        g_pointer_sample_valid = false;
     } else if (n > 0 && n < int(buf.size())) {
         if (!shown)
             fprintf(stderr, "[host] native screen shown (%d bytes)\n", n);
         shown = true;
         platform_ui_native_screen(g_window, buf.data(), recomp_screen_command);
     }
+    reconcile_os_cursor();
 }
 
 // The commands the game offers on its screen now (recomp_hotkeys_state), the

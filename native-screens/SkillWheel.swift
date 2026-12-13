@@ -795,6 +795,7 @@ struct SkillWheelView: View {
                 .menuStyle(.button)
                 .buttonStyle(.plain)
                 .menuIndicator(.hidden)
+                .clickable()
             }
             ScrollView {
                 details(phone: phone)

@@ -222,3 +222,12 @@ void homm5_ai_log_open(X86 *c);
 #define FN_00ba9e00 homm5_ai_log_open
 void homm5_ai_think(X86 *c);
 #define FN_00d7e990 homm5_ai_think
+
+/* Computer players plan buildings at the price they are charged
+ * (native/ai_prices.c): the two price comparisons and the AI's trade. */
+void homm5_ai_price_ratio(X86 *c);
+#define FN_00a46120 homm5_ai_price_ratio
+void homm5_ai_price_covers(X86 *c);
+#define FN_00a462c0 homm5_ai_price_covers
+void homm5_ai_price_trade(X86 *c);
+#define FN_00dcbb90 homm5_ai_price_trade

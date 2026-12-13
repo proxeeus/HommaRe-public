@@ -645,3 +645,18 @@ void fn_0050ba90(X86 *c);
 #define HOMM5_AI_LOG_ACTIONS 0x0121691f      /* combat_actions_log.log; 00d7d610 */
 #define HOMM5_AI_LOG_OPEN_ORIG fn_00ba9e00   /* names the adventure logs; 0062f0b0 at a map's load */
 #define HOMM5_AI_THINK_ORIG fn_00d7e990      /* one combat AI move */
+
+/* What computer players are charged (native/ai_prices.c). */
+#define HOMM5_VT_PLAYER 0x00fc515c           /* NWorld::CPlayer's IPlayer; +0x18c: a computer? */
+#define HOMM5_PLAYER_RESOURCES 0x3c          /* int[7]; vt+0xd8 returns it (00996d70) */
+#define HOMM5_PLAYER_WORLD 0x228             /* its vt+0x120: the difficulty, 2 Hard, 3 Heroic */
+#define HOMM5_PLAYER_CHANGE 0x614            /* int[7]: thousandths left over (00c05720) */
+#define HOMM5_AI_SHARE_HARD 0x00f4a0b0       /* float 1/2; 00ca8010 */
+#define HOMM5_AI_SHARE_HEROIC 0x00fad6bc     /* float 1/3 */
+#define HOMM5_AI_SHARE_IMPOSSIBLE 0x00f4b528 /* float 1/4 */
+#define HOMM5_AI_PRICE_RATIO_ORIG fn_00a46120
+#define HOMM5_AI_PRICE_COVERS_ORIG fn_00a462c0
+#define HOMM5_AI_PRICE_TRADE_ORIG fn_00dcbb90
+#define HOMM5_AI_PRICE_RET_CAN_BUILD 0x00acb170 /* 00acaf50: can the town build it */
+#define HOMM5_AI_PRICE_RET_COMMAND 0x00b28c73   /* 00b28b30: CUpgradeTownBuildingCmd runs */
+#define HOMM5_AI_PRICE_RET_TRADE 0x00d180cc     /* 00d17df0: the AI chooses a building */
